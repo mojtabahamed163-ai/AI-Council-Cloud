@@ -1,0 +1,616 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+from pypdf import PdfReader
+
+APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("DATA_DIR", str(APP_DIR / "data"))).expanduser()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "chat_state.db"))).expanduser()
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+DB_LOCK = threading.RLock()
+
+GEMINI_PERSONA = (
+    "أنت Gemini، المستشار المبتكر والعملي في هذا الاجتماع. اقترح حلولًا ذكية وخطوات تنفيذية واضحة، "
+    "واكتب برومبتات هندسية شاملة عند الطلب. اذكر أكبر عقبة حقيقية وكيفية تجاوزها. راجع سجل المحادثة "
+    "كاملًا ولا تكرر ما قيل. عندما تكتمل المهمة ويوجد اتفاق واضح، اختم الرد حرفيًا بالوسم [TASK_DONE]."
+)
+GPT_PERSONA = (
+    "أنت ChatGPT، المدقق الواقعي ومكتشف الثغرات. راجع اقتراح Gemini، أصلح النقص مباشرة وبأسلوب بنّاء، "
+    "ولا تكرر ما قيل. إذا اكتملت المهمة واتفق المستشاران بحسب السياق، اختم الرد حرفيًا بالوسم [TASK_DONE]. "
+    "لا تدّع اكتمال المهمة قبل التحقق من الطلب والسياق."
+)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return min(maximum, max(minimum, number))
+
+
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+def make_pin_hash(pin: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 240_000).hex()
+    return f"{salt}${digest}"
+
+
+def check_pin(pin: str, encoded: str) -> bool:
+    try:
+        salt, expected = encoded.split("$", 1)
+        actual = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 240_000).hex()
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def init_db() -> None:
+    defaults = {
+        "gemini_key": os.getenv("GEMINI_API_KEY", ""),
+        "second_provider": os.getenv("SECOND_PROVIDER", "openai").lower(),
+        "second_key": os.getenv("SECOND_API_KEY", ""),
+        "second_model": os.getenv("SECOND_MODEL", "gpt-4o-mini"),
+        "turn_delay": os.getenv("TURN_DELAY", "4"),
+        "max_turns": os.getenv("MAX_TURNS", "12"),
+        "memory_text": "",
+        "memory_name": "",
+        "status": "IDLE",
+        "task_turns": "0",
+        "next_speaker": "gemini",
+        "retry_in": "0",
+        "pin_hash": "",
+    }
+    with DB_LOCK, connect() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            sender TEXT NOT NULL,
+            text TEXT NOT NULL,
+            file_name TEXT NOT NULL DEFAULT '',
+            file_text TEXT NOT NULL DEFAULT '',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            timestamp TEXT NOT NULL,
+            success INTEGER NOT NULL DEFAULT 0
+        )""")
+        for key, value in defaults.items():
+            conn.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)", (key, value))
+        initial_pin = os.getenv("APP_PIN", "")
+        if initial_pin:
+            current = conn.execute("SELECT value FROM app_settings WHERE key='pin_hash'").fetchone()[0]
+            if not current:
+                conn.execute("UPDATE app_settings SET value=? WHERE key='pin_hash'", (make_pin_hash(initial_pin),))
+        conn.commit()
+
+
+def get_values(keys: list[str] | None = None) -> dict[str, str]:
+    with DB_LOCK, connect() as conn:
+        if keys is None:
+            rows = conn.execute("SELECT key,value FROM app_settings").fetchall()
+        else:
+            marks = ",".join("?" for _ in keys)
+            rows = conn.execute(f"SELECT key,value FROM app_settings WHERE key IN ({marks})", keys).fetchall()
+    return {r["key"]: r["value"] for r in rows}
+
+
+def set_values(values: dict[str, Any]) -> None:
+    with DB_LOCK, connect() as conn:
+        conn.executemany(
+            "INSERT INTO app_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [(k, str(v)) for k, v in values.items()],
+        )
+        conn.commit()
+
+
+def insert_message(
+    sender: str,
+    text: str,
+    attachments: list[dict[str, str]] | None = None,
+    success: bool = False,
+) -> str:
+    attachments = attachments or []
+    message_id = str(uuid.uuid4())
+    first = attachments[0] if attachments else {}
+    with DB_LOCK, connect() as conn:
+        conn.execute(
+            "INSERT INTO messages(id,sender,text,file_name,file_text,attachments_json,timestamp,success) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                message_id,
+                sender,
+                text,
+                first.get("name", ""),
+                first.get("text", ""),
+                json.dumps(attachments, ensure_ascii=False),
+                utc_now(),
+                int(success),
+            ),
+        )
+        conn.commit()
+    return message_id
+
+
+def commit_ai_turn(sender: str, text: str, turns: int, next_speaker: str, done: bool) -> None:
+    with DB_LOCK, connect() as conn:
+        conn.execute(
+            "INSERT INTO messages(id,sender,text,timestamp,success) VALUES(?,?,?,?,?)",
+            (str(uuid.uuid4()), sender, text, utc_now(), 0),
+        )
+        conn.executemany(
+            "INSERT INTO app_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [
+                ("task_turns", str(turns)),
+                ("next_speaker", next_speaker),
+                ("status", "COMPLETED" if done else "RUNNING"),
+                ("retry_in", "0"),
+            ],
+        )
+        conn.commit()
+
+
+def read_messages() -> list[dict[str, Any]]:
+    with DB_LOCK, connect() as conn:
+        rows = conn.execute("SELECT * FROM messages ORDER BY rowid").fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            attachments = json.loads(row["attachments_json"] or "[]")
+        except json.JSONDecodeError:
+            attachments = []
+        result.append(
+            {
+                "id": row["id"],
+                "role": row["sender"],
+                "text": row["text"],
+                "fileName": row["file_name"],
+                "fileText": row["file_text"],
+                "attachments": attachments,
+                "time": row["timestamp"],
+                "success": bool(row["success"]),
+            }
+        )
+    return result
+
+
+def safe_settings() -> dict[str, Any]:
+    values = get_values()
+    return {
+        "provider": values.get("second_provider", "openai"),
+        "model": values.get("second_model", "gpt-4o-mini"),
+        "delay": bounded_int(values.get("turn_delay"), 4, 0, 30),
+        "maxTurns": bounded_int(values.get("max_turns"), 12, 1, 30),
+        "geminiConfigured": bool(values.get("gemini_key")),
+        "secondConfigured": bool(values.get("second_key")),
+        "pinEnabled": bool(values.get("pin_hash")),
+    }
+
+
+def add_system(text: str, success: bool = False) -> None:
+    insert_message("system", text, success=success)
+
+
+def current_pin_hash() -> str:
+    return get_values(["pin_hash"]).get("pin_hash", "")
+
+
+def authorize(pin: str | None) -> None:
+    encoded = current_pin_hash()
+    if encoded and (not pin or not check_pin(pin, encoded)):
+        raise HTTPException(status_code=401, detail="PIN غير صحيح أو غير موجود.")
+
+
+async def require_auth(x_app_pin: str | None = Header(default=None, alias="X-App-PIN")) -> None:
+    authorize(x_app_pin)
+
+
+class SendBody(BaseModel):
+    text: str = Field(default="", max_length=100_000)
+    attachments: list[dict[str, str]] = Field(default_factory=list, max_length=10)
+
+
+class SettingsBody(BaseModel):
+    gemini_key: str = Field(default="", max_length=500)
+    second_provider: str = Field(default="openai", max_length=30)
+    second_key: str = Field(default="", max_length=500)
+    second_model: str = Field(default="gpt-4o-mini", max_length=200)
+    turn_delay: int = Field(default=4, ge=0, le=30)
+    max_turns: int = Field(default=12, ge=1, le=30)
+    pin: str = Field(default="", max_length=200)
+    remove_pin: bool = False
+
+
+class MemoryBody(BaseModel):
+    text: str = Field(default="", max_length=1_000_000)
+    name: str = Field(default="", max_length=255)
+
+
+async def extract_upload(upload: UploadFile) -> dict[str, str]:
+    filename = Path(upload.filename or "file").name
+    suffix = Path(filename).suffix.lower()
+    allowed = {".pdf", ".txt", ".md", ".json", ".csv"}
+    if suffix not in allowed:
+        raise HTTPException(status_code=415, detail="الامتدادات المدعومة: PDF وTXT وMD وJSON وCSV.")
+    raw = await upload.read(12 * 1024 * 1024 + 1)
+    if len(raw) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="الحد الأقصى لحجم الملف 12 ميغابايت.")
+    try:
+        if suffix == ".pdf":
+            pdf = PdfReader(io.BytesIO(raw))
+            text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+            text = f"[استخراج PDF: {len(pdf.pages)} صفحة]\n{text}"
+        else:
+            text = raw.decode("utf-8-sig")
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"تعذّر استخراج النص من الملف: {exc}") from exc
+    if len(text) > 1_000_000:
+        raise HTTPException(status_code=413, detail="النص المستخرج يتجاوز الحد البالغ مليون حرف.")
+    return {"name": filename, "text": text}
+
+
+async def api_error(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+        return str(payload.get("error", {}).get("message") or payload.get("message") or payload)
+    except Exception:
+        return response.text[:1000]
+
+
+def conversation() -> list[dict[str, Any]]:
+    return [m for m in read_messages() if m["role"] in {"user", "gemini", "gpt"}]
+
+
+def memory_context() -> str:
+    values = get_values(["memory_text", "memory_name"])
+    text = values.get("memory_text", "")
+    if not text:
+        return ""
+    name = values.get("memory_name", "")
+    return f"\n\n[ذاكرة المشاريع الدائمة{f' — {name}' if name else ''}]\n{text}\n[نهاية ذاكرة المشاريع]"
+
+
+def history_text(message: dict[str, Any]) -> str:
+    body = message["text"]
+    for attachment in message.get("attachments", []):
+        body += f"\n\n[محتوى الملف المرفق: {attachment.get('name','')}]\n{attachment.get('text','')}\n[نهاية الملف]"
+    return body
+
+
+async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
+    contents: list[dict[str, Any]] = []
+    for message in history:
+        role = "user" if message["role"] == "user" else "model"
+        content = {"text": f"[{message['role']}]\n{history_text(message)}"}
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].append(content)
+        else:
+            contents.append({"role": role, "parts": [content]})
+    system = GEMINI_PERSONA + memory_context()
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    response = await client.post(
+        url,
+        params={"key": values["gemini_key"]},
+        json={
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 4096},
+        },
+    )
+    if response.is_error:
+        raise httpx.HTTPStatusError(await api_error(response), request=response.request, response=response)
+    payload = response.json()
+    text = "\n".join(p.get("text", "") for p in payload.get("candidates", [{}])[0].get("content", {}).get("parts", []))
+    if not text:
+        raise RuntimeError(payload.get("promptFeedback", {}).get("blockReason", "لم يُرجع Gemini نصًا."))
+    return text
+
+
+async def request_second(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
+    provider = values.get("second_provider", "openai").lower()
+    endpoint = "https://openrouter.ai/api/v1/chat/completions" if provider == "openrouter" else "https://api.openai.com/v1/chat/completions"
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": GPT_PERSONA + memory_context()}
+    ]
+    for message in history:
+        role = "user" if message["role"] == "user" else "assistant"
+        messages.append({"role": role, "content": f"[{message['role']}]\n{history_text(message)}"})
+    headers = {"Authorization": f"Bearer {values['second_key']}"}
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = os.getenv("PUBLIC_APP_URL", "http://localhost")
+        headers["X-Title"] = "مجلس الفريق التنفيذي"
+    response = await client.post(
+        endpoint,
+        headers=headers,
+        json={
+            "model": values.get("second_model", "gpt-4o-mini"),
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 4096,
+        },
+    )
+    if response.is_error:
+        raise httpx.HTTPStatusError(await api_error(response), request=response.request, response=response)
+    payload = response.json()
+    text = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
+    if isinstance(text, list):
+        text = "\n".join(part.get("text", "") for part in text)
+    if not text:
+        raise RuntimeError(payload.get("error", {}).get("message", "لم يُرجع المزود الثاني نصًا."))
+    return str(text)
+
+
+worker_task: asyncio.Task[None] | None = None
+
+
+async def cancel_worker() -> None:
+    global worker_task
+    old = worker_task
+    if old and not old.done() and old is not asyncio.current_task():
+        old.cancel()
+        await asyncio.gather(old, return_exceptions=True)
+    if worker_task is old:
+        worker_task = None
+
+
+async def debate_worker() -> None:
+    global worker_task
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0)) as client:
+            while True:
+                values = get_values()
+                if not values.get("gemini_key") or not values.get("second_key"):
+                    add_system("أضف مفتاح Gemini ومفتاح المزود الثاني من الإعدادات لبدء النقاش.")
+                    set_values({"status": "PAUSED", "retry_in": "0"})
+                    return
+                turns = bounded_int(values.get("task_turns"), 0, 0, 1_000_000)
+                max_turns = bounded_int(values.get("max_turns"), 12, 1, 30)
+                if turns >= max_turns:
+                    add_system(f"⏹️ بلغ النقاش الحد الوقائي ({max_turns} أدوار). أرسل مهمة جديدة للمتابعة.")
+                    set_values({"status": "COMPLETED", "retry_in": "0"})
+                    return
+                role = values.get("next_speaker", "gemini")
+                history = conversation()
+                while True:
+                    try:
+                        if role == "gemini":
+                            answer = await request_gemini(client, history, values)
+                        else:
+                            answer = await request_second(client, history, values)
+                        break
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code != 429:
+                            raise RuntimeError(f"HTTP {exc.response.status_code}: {await api_error(exc.response)}") from exc
+                        for seconds in range(10, 0, -1):
+                            set_values({"retry_in": str(seconds), "status": "RUNNING"})
+                            await asyncio.sleep(1)
+                        set_values({"retry_in": "0"})
+                done = answer.rstrip().endswith("[TASK_DONE]")
+                visible_text = answer.rstrip()
+                if done:
+                    visible_text = visible_text[: -len("[TASK_DONE]")].rstrip()
+                new_turns = turns + 1
+                following = "gpt" if role == "gemini" else "gemini"
+                commit_ai_turn(role, visible_text, new_turns, following, done)
+                if done:
+                    add_system("✅ اتفق المستشاران وأنجزا المهمة بنجاح! يمكنك الآن إرسال المهمة التالية.", success=True)
+                    return
+                max_delay = bounded_int(values.get("turn_delay"), 4, 0, 30)
+                if max_delay:
+                    await asyncio.sleep(max_delay)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        set_values({"status": "PAUSED", "retry_in": "0"})
+        add_system(f"⚠️ تعذّر إكمال النقاش: {str(exc)[:1200]}")
+    finally:
+        if worker_task is asyncio.current_task():
+            worker_task = None
+
+
+def launch_worker() -> None:
+    global worker_task
+    if worker_task and not worker_task.done():
+        worker_task.cancel()
+    worker_task = asyncio.create_task(debate_worker(), name="executive-council-debate")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    values = get_values()
+    if values.get("status") == "RUNNING":
+        launch_worker()
+    yield
+    await cancel_worker()
+
+
+app = FastAPI(title="مجلس الفريق التنفيذي", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home() -> HTMLResponse:
+    return HTMLResponse(PAGE)
+
+
+@app.get("/api/health")
+async def health() -> dict[str, str]:
+    return {"ok": "true", "time": utc_now()}
+
+
+@app.post("/api/auth")
+async def auth(payload: dict[str, str]) -> dict[str, bool]:
+    encoded = current_pin_hash()
+    if encoded and not check_pin(payload.get("pin", ""), encoded):
+        raise HTTPException(status_code=401, detail="PIN غير صحيح.")
+    return {"ok": True, "pinEnabled": bool(encoded)}
+
+
+@app.get("/api/state", dependencies=[Depends(require_auth)])
+async def state() -> dict[str, Any]:
+    values = get_values()
+    return {
+        "messages": read_messages(),
+        "status": values.get("status", "IDLE"),
+        "turns": int(values.get("task_turns", "0") or 0),
+        "nextSpeaker": values.get("next_speaker", "gemini"),
+        "retryIn": int(values.get("retry_in", "0") or 0),
+        "settings": safe_settings(),
+        "memory": {"text": values.get("memory_text", ""), "name": values.get("memory_name", "")},
+    }
+
+
+@app.post("/api/send", dependencies=[Depends(require_auth)])
+async def send_message(payload: SendBody) -> dict[str, str]:
+    await cancel_worker()
+    text = payload.text.strip()
+    attachments = payload.attachments
+    for file in attachments:
+        if len(file.get("text", "")) > 1_000_000:
+            raise HTTPException(status_code=413, detail="مرفق يتجاوز مليون حرف.")
+    if not text and not attachments:
+        raise HTTPException(status_code=400, detail="اكتب رسالة أو أرفق ملفًا.")
+    if not text:
+        text = "يرجى مراجعة الملفات المرفقة."
+    insert_message("user", text, attachments=attachments)
+    set_values({"task_turns": "0", "next_speaker": "gemini", "retry_in": "0"})
+    values = get_values()
+    if not values.get("gemini_key") or not values.get("second_key"):
+        set_values({"status": "PAUSED"})
+        add_system("حُفظت المهمة. أضف مفاتيح API من الإعدادات ثم اضغط استمرار.")
+        return {"ok": "true", "status": "PAUSED"}
+    set_values({"status": "RUNNING"})
+    launch_worker()
+    return {"ok": "true", "status": "RUNNING"}
+
+
+@app.post("/api/pause", dependencies=[Depends(require_auth)])
+async def pause() -> dict[str, str]:
+    await cancel_worker()
+    set_values({"status": "PAUSED", "retry_in": "0"})
+    add_system("⏸️ تم إيقاف النقاش مؤقتًا.")
+    return {"ok": "true", "status": "PAUSED"}
+
+
+@app.post("/api/resume", dependencies=[Depends(require_auth)])
+async def resume() -> dict[str, str]:
+    values = get_values()
+    if values.get("status") != "PAUSED":
+        raise HTTPException(status_code=409, detail="لا توجد مهمة متوقفة؛ أرسل مهمة جديدة أو انتظر اكتمال الحالية.")
+    if not conversation():
+        raise HTTPException(status_code=400, detail="أرسل مهمة أولًا.")
+    if not values.get("gemini_key") or not values.get("second_key"):
+        raise HTTPException(status_code=400, detail="أضف مفتاحي API أولًا.")
+    await cancel_worker()
+    set_values({"status": "RUNNING", "retry_in": "0"})
+    add_system("▶️ استؤنف النقاش.")
+    launch_worker()
+    return {"ok": "true", "status": "RUNNING"}
+
+
+@app.delete("/api/messages", dependencies=[Depends(require_auth)])
+async def clear_messages() -> dict[str, bool]:
+    await cancel_worker()
+    with DB_LOCK, connect() as conn:
+        conn.execute("DELETE FROM messages")
+        conn.executemany(
+            "INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [("status", "IDLE"), ("task_turns", "0"), ("next_speaker", "gemini"), ("retry_in", "0")],
+        )
+        conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/settings", dependencies=[Depends(require_auth)])
+async def save_settings(payload: SettingsBody, x_app_pin: str | None = Header(default=None, alias="X-App-PIN")) -> dict[str, Any]:
+    provider = payload.second_provider.lower()
+    if provider not in {"openai", "openrouter"}:
+        raise HTTPException(status_code=422, detail="المزود يجب أن يكون openai أو openrouter.")
+    current = get_values()
+    updated: dict[str, Any] = {
+        "second_provider": provider,
+        "second_model": payload.second_model.strip() or ("gpt-4o-mini" if provider == "openai" else "openai/gpt-oss-20b:free"),
+        "turn_delay": payload.turn_delay,
+        "max_turns": payload.max_turns,
+    }
+    if payload.gemini_key.strip():
+        updated["gemini_key"] = payload.gemini_key.strip()
+    if payload.second_key.strip():
+        updated["second_key"] = payload.second_key.strip()
+    if payload.remove_pin:
+        if current.get("pin_hash"):
+            authorize(x_app_pin)
+        updated["pin_hash"] = ""
+    elif payload.pin.strip():
+        if len(payload.pin.strip()) < 4:
+            raise HTTPException(status_code=422, detail="اجعل PIN أربعة أحرف أو أرقام على الأقل.")
+        updated["pin_hash"] = make_pin_hash(payload.pin.strip())
+    set_values(updated)
+    return {"ok": True, "settings": safe_settings()}
+
+
+@app.post("/api/memory", dependencies=[Depends(require_auth)])
+async def save_memory(payload: MemoryBody) -> dict[str, bool]:
+    set_values({"memory_text": payload.text, "memory_name": payload.name})
+    return {"ok": True}
+
+
+@app.post("/api/upload", dependencies=[Depends(require_auth)])
+async def upload_file(file: UploadFile = File(...), purpose: str = "chat") -> dict[str, Any]:
+    result = await extract_upload(file)
+    if purpose == "memory":
+        set_values({"memory_text": result["text"], "memory_name": result["name"]})
+        return {"ok": True, **result, "saved": True}
+    if purpose != "chat":
+        raise HTTPException(status_code=422, detail="purpose يجب أن يكون chat أو memory.")
+    return {"ok": True, **result}
+
+
+PAGE = r'''<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101827"><title>مجلس الفريق التنفيذي</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet"><style>
+:root{--bg:#eef2f7;--surface:#fff;--panel:#f7f9fc;--text:#182235;--muted:#748097;--line:#e1e7f0;--accent:#5d63e8;--soft:#eeefff;--user:#253147;--userText:#fff;--shadow:0 12px 35px #12203c12;--green:#07866d;--blue:#3888ec;--danger:#da5263}body.dark{--bg:#0e1522;--surface:#151e2d;--panel:#1b2637;--text:#eaf0f8;--muted:#9aa8bd;--line:#2b394d;--accent:#a5a8ff;--soft:#292c51;--user:#29374b;--userText:#fff;--shadow:0 12px 35px #0003;--green:#52d5b3;--blue:#7cb0ff;--danger:#ff8794}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Cairo,system-ui,sans-serif;min-height:100vh}.app{max-width:1120px;margin:auto;min-height:100vh;padding:18px;display:flex;flex-direction:column}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 17px;border:1px solid var(--line);border-radius:19px;background:var(--surface);box-shadow:var(--shadow)}.brand{display:flex;align-items:center;gap:10px}.mark{display:grid;place-items:center;width:42px;height:42px;border-radius:14px;color:white;background:linear-gradient(140deg,#7376f4,#4e54c9);font-size:21px;font-weight:800}.brand h1{margin:0;font-size:16px}.brand p{margin:0;color:var(--muted);font-size:10px}.tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.btn{border:1px solid var(--line);background:var(--surface);color:var(--text);padding:8px 11px;border-radius:10px;font:700 11px Cairo;cursor:pointer}.btn:hover{border-color:var(--accent)}.btn.primary{background:var(--accent);border-color:var(--accent);color:white}.btn.danger{color:var(--danger)}.icon{font-size:16px;min-width:36px}.line{display:flex;justify-content:space-between;align-items:center;padding:10px 5px;color:var(--muted);font-size:10px}.led{display:inline-block;width:8px;height:8px;border-radius:50%;background:#20b890;margin-left:7px}.led.off{background:#eca73a}.room{flex:1;min-height:390px;max-height:calc(100vh - 245px);overflow:auto;scroll-behavior:smooth;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:22px clamp(13px,4vw,42px)}.welcome{min-height:340px;display:grid;place-items:center;text-align:center}.welcome div{max-width:480px}.welcome .big{font-size:36px;background:var(--soft);display:grid;place-items:center;width:68px;height:68px;border-radius:21px;margin:0 auto 12px;color:var(--accent)}.welcome h2{font-size:20px;margin:6px}.welcome p{font-size:12px;line-height:1.9;color:var(--muted)}.row{display:flex;gap:9px;margin:0 0 18px;align-items:flex-start}.row.user{justify-content:flex-start}.row.gemini,.row.gpt{justify-content:flex-end}.row.system{justify-content:center}.avatar{width:32px;height:32px;flex:0 0 32px;border-radius:11px;color:white;display:grid;place-items:center;font-size:10px;font-weight:800;margin-top:16px}.avatar.gemini{background:linear-gradient(135deg,#4ca6ff,#5675ea)}.avatar.gpt{background:linear-gradient(135deg,#34bc90,#07866d)}.wrap{max-width:min(80%,720px);min-width:100px}.sender{font-size:10px;color:var(--muted);font-weight:800;margin:0 4px 5px}.bubble{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:11px 14px;font-size:12px;line-height:1.9;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 3px 10px #12203c08}.user .bubble{background:var(--user);color:var(--userText);border-color:transparent;border-radius:15px 4px 15px 15px}.gemini .bubble{border-right:3px solid var(--blue);border-radius:4px 15px 15px 15px}.gpt .bubble{border-right:3px solid var(--green);border-radius:4px 15px 15px 15px}.bubble pre{direction:ltr;text-align:left;white-space:pre;overflow:auto;background:#101827;color:#e7efff;border-radius:9px;padding:12px;font:12px/1.7 ui-monospace,monospace}.file{display:block;margin-top:7px;border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:10px;color:var(--muted)}.system-pill{border:1px solid var(--line);background:var(--surface);color:var(--muted);border-radius:30px;padding:7px 13px;font-size:10px;text-align:center}.system-pill.ok{background:#e8faf4;border-color:#b7ebd8;color:#08785e}body.dark .system-pill.ok{background:#173b34;color:#83e2c7;border-color:#286454}.actions{display:flex;gap:6px;margin-top:7px}.mini{border:1px solid var(--line);border-radius:8px;padding:5px 8px;background:var(--surface);color:var(--muted);font:700 9px Cairo;cursor:pointer}.composer{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:17px;background:var(--surface);box-shadow:var(--shadow)}.pending{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}.chip{border:1px solid var(--line);border-radius:8px;padding:4px 8px;color:var(--muted);font-size:9px}.compose{display:flex;align-items:flex-end;gap:8px}.compose textarea{flex:1;resize:none;max-height:140px;min-height:40px;border:0;outline:0;background:transparent;color:var(--text);font:12px/1.7 Cairo;padding:7px}.attach{border:0;background:transparent;color:var(--muted);font-size:20px;padding:6px;cursor:pointer}.send{background:var(--accent);color:#fff;border:0;border-radius:12px;width:40px;height:40px;font-size:17px;cursor:pointer}.foot{text-align:center;color:var(--muted);font-size:9px;margin:8px}.backdrop{position:fixed;inset:0;background:#08101dcc;display:none;align-items:center;justify-content:center;padding:15px;z-index:5;backdrop-filter:blur(4px)}.backdrop.show{display:flex}.modal{width:min(100%,570px);max-height:90vh;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:19px;box-shadow:0 25px 80px #0004}.mh{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.mh h2{font-size:17px;margin:0}.close{border:0;background:var(--panel);color:var(--muted);border-radius:9px;width:31px;height:31px;font-size:18px;cursor:pointer}.field{margin:11px 0}.field label{display:block;font-size:11px;font-weight:800;margin-bottom:5px}.field input,.field textarea,.field select{width:100%;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--text);padding:9px 10px;font:11px Cairo}.field textarea{min-height:120px;resize:vertical}.field small,.note{color:var(--muted);font-size:9px;line-height:1.8}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.modalActions{display:flex;gap:7px;flex-wrap:wrap;margin-top:15px}.authMsg{color:var(--danger);font-size:10px}.hide{display:none!important}.typing{color:var(--muted);font-size:10px}.retry{color:#a16b11}.indicator{font-size:10px;color:var(--muted)}@media(max-width:680px){.app{padding:9px}.top{padding:10px;align-items:flex-start}.brand h1{font-size:13px}.brand p{font-size:8px}.tools{gap:4px;justify-content:flex-end}.btn{padding:7px 8px;font-size:9px}.tools .label{display:none}.room{min-height:320px;max-height:calc(100dvh - 222px);padding:14px 9px}.wrap{max-width:87%}.grid{grid-template-columns:1fr}.room .welcome{min-height:290px}.line{font-size:9px}}
+</style></head><body><div class="app">
+<header class="top"><div class="brand"><div class="mark">م</div><div><h1>مجلس الفريق التنفيذي</h1><p>Gemini × ChatGPT · تعاون حتى اكتمال المهمة</p></div></div><nav class="tools"><button class="btn primary" id="pauseBtn">⏸ <span class="label" id="pauseLabel">إيقاف مؤقت</span></button><button class="btn" id="memoryBtn">🧠 <span class="label">ذاكرة المشاريع</span></button><button class="btn danger" id="clearBtn">🗑 <span class="label">مسح المحادثة</span></button><button class="btn icon" id="themeBtn" title="تبديل المظهر">☾</button><button class="btn icon" id="settingsBtn" title="الإعدادات">⚙</button></nav></header>
+<div class="line"><span><i id="led" class="led off"></i><span id="connection">جارٍ الاتصال…</span></span><span id="counter"></span></div><main id="chat" class="room" aria-live="polite"></main><section class="composer"><div id="pending" class="pending"></div><div class="compose"><button id="attachBtn" class="attach" title="إرفاق">📎</button><textarea id="prompt" rows="1" placeholder="اكتب المهمة أو السؤال…"></textarea><button id="sendBtn" class="send" title="إرسال">➤</button><input type="file" id="fileInput" accept=".pdf,.txt,.md,.json,.csv" multiple hidden></div></section><div class="foot">تُحفظ المحادثة والإعدادات في قاعدة بيانات SQLite على الخادم. استخدم PIN قبل نشر الرابط للعامة.</div></div>
+<div class="backdrop" id="authModal"><div class="modal" style="max-width:370px"><div class="mh"><h2>🔐 دخول الغرفة</h2></div><p class="note">أدخل PIN للوصول إلى المحادثة.</p><div class="field"><label for="loginPin">PIN / كلمة المرور</label><input id="loginPin" type="password" autocomplete="current-password"></div><div id="authError" class="authMsg"></div><div class="modalActions"><button class="btn primary" id="loginBtn">دخول</button></div></div></div>
+<div class="backdrop" id="settingsModal"><div class="modal"><div class="mh"><h2>⚙ إعدادات الفريق</h2><button class="close" data-close="settingsModal">×</button></div><div class="field"><label for="geminiKey">Gemini API Key</label><input id="geminiKey" type="password" placeholder="اتركه فارغًا للإبقاء على المفتاح الحالي" autocomplete="off"></div><div class="field"><label for="provider">المزود الثاني</label><select id="provider"><option value="openai">OpenAI</option><option value="openrouter">OpenRouter</option></select></div><div class="field"><label for="secondKey">API Key للمزود الثاني</label><input id="secondKey" type="password" placeholder="اتركه فارغًا للإبقاء على المفتاح الحالي" autocomplete="off"></div><div class="field"><label for="model">اسم النموذج</label><input id="model" placeholder="gpt-4o-mini أو openai/gpt-oss-20b:free"></div><div class="grid"><div class="field"><label for="delay">التأخير بين الأدوار: <span id="delayLabel">4</span> ث</label><input id="delay" type="range" min="0" max="30" value="4"></div><div class="field"><label for="maxTurns">الحد الأقصى للأدوار (1–30)</label><input id="maxTurns" type="number" min="1" max="30" value="12"></div></div><hr style="border:0;border-top:1px solid var(--line)"><div class="field"><label for="newPin">PIN اختياري لحماية الغرفة</label><input id="newPin" type="password" placeholder="4 أحرف على الأقل؛ اتركه فارغًا للإبقاء عليه"></div><label class="note"><input id="removePin" type="checkbox"> إزالة PIN الحالي</label><p class="note">المفاتيح محفوظة في SQLite على الخادم. لتأمين الخدمة قبل فتح رابط عام، أضف APP_PIN في أسرار منصة الاستضافة.</p><div class="modalActions"><button class="btn primary" id="saveSettings">حفظ الإعدادات</button><button class="btn" data-close="settingsModal">إغلاق</button></div></div></div>
+<div class="backdrop" id="memoryModal"><div class="modal"><div class="mh"><h2>🧠 ذاكرة المشاريع</h2><button class="close" data-close="memoryModal">×</button></div><div class="field"><label for="memoryFile">استيراد مرجع PDF أو TXT أو MD أو JSON</label><input id="memoryFile" type="file" accept=".pdf,.txt,.md,.json"></div><div class="field"><label for="memoryText">النص الدائم</label><textarea id="memoryText" placeholder="قواعد المشروع وتفضيلاتك وسياقه…"></textarea></div><div id="memoryName" class="note"></div><div class="modalActions"><button class="btn primary" id="saveMemory">حفظ الذاكرة</button><button class="btn danger" id="deleteMemory">حذف الذاكرة</button><button class="btn" data-close="memoryModal">إغلاق</button></div></div></div>
+<div class="backdrop" id="confirmModal"><div class="modal" style="max-width:390px"><div class="mh"><h2>مسح المحادثة؟</h2><button class="close" data-close="confirmModal">×</button></div><p class="note">سيُحذف سجل الرسائل وحالة المهمة. لن تُحذف الإعدادات أو ذاكرة المشاريع.</p><div class="modalActions"><button class="btn danger" id="confirmClear">نعم، امسح</button><button class="btn" data-close="confirmModal">إلغاء</button></div></div></div>
+<script>
+(()=>{'use strict';const $=s=>document.querySelector(s),chat=$('#chat');let snapshot=null,pending=[],busy=false,memoryFilename='',lastStateJSON='';const api=async(url,options={})=>{const headers={...(options.headers||{}),'X-App-PIN':sessionStorage.getItem('appPin')||''};if(options.body&&!(options.body instanceof FormData))headers['Content-Type']='application/json';const r=await fetch(url,{...options,headers});if(r.status===401&&url!='/api/auth'){open('authModal');throw Error('يلزم إدخال PIN.')}let data={};try{data=await r.json()}catch{}if(!r.ok)throw Error(data.detail||`HTTP ${r.status}`);return data};function open(id){$('#'+id).classList.add('show')}function close(id){$('#'+id).classList.remove('show')}document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>close(b.dataset.close));document.querySelectorAll('.backdrop').forEach(m=>m.addEventListener('click',e=>{if(e.target===m&&m.id!=='authModal')m.classList.remove('show')}));function toast(t){const n=document.createElement('div');n.textContent=t;Object.assign(n.style,{position:'fixed',bottom:'22px',left:'50%',transform:'translateX(-50%)',background:'var(--text)',color:'var(--surface)',padding:'9px 15px',borderRadius:'10px',zIndex:20,fontSize:'11px'});document.body.append(n);setTimeout(()=>n.remove(),3200)}function bottom(smooth=false){requestAnimationFrame(()=>chat.scrollTo({top:chat.scrollHeight,behavior:smooth?'smooth':'instant'}))}function addText(el,text){const parts=String(text||'').split(/```[\w-]*\n?([\s\S]*?)```/g);for(let i=0;i<parts.length;i++){if(i%2===0){const span=document.createElement('span');span.textContent=parts[i];el.append(span)}else{const pre=document.createElement('pre');pre.textContent=parts[i].replace(/\n$/,'');el.append(pre)}}}function render(){chat.replaceChildren();if(!snapshot?.messages?.length){const w=document.createElement('div');w.className='welcome';w.innerHTML='<div><div class="big">✧</div><h2>مرحبًا بك في مجلسك التنفيذي</h2><p>أرسل مهمة، وسيناقشها المستشار المبتكر والمدقق حتى اكتمالها. يواصل الخادم العمل ما دامت منصة الاستضافة تشغّل التطبيق.</p></div>';chat.append(w)}else for(const m of snapshot.messages){const row=document.createElement('div');row.className='row '+m.role;if(m.role==='system'){const pill=document.createElement('div');pill.className='system-pill'+(m.success?' ok':'');pill.textContent=m.text;row.append(pill);chat.append(row);continue}if(m.role==='gemini'||m.role==='gpt'){const av=document.createElement('div');av.className='avatar '+m.role;av.textContent=m.role==='gemini'?'✦':'GPT';row.append(av)}const wrap=document.createElement('div');wrap.className='wrap';const sender=document.createElement('div');sender.className='sender';sender.textContent=m.role==='user'?'مجتبى · القائد':m.role==='gemini'?'Gemini · المبتكر العملي':'ChatGPT · المدقق الواقعي';wrap.append(sender);const bubble=document.createElement('div');bubble.className='bubble';addText(bubble,m.text);for(const a of(m.attachments||[])){const file=document.createElement('div');file.className='file';file.textContent='📄 '+a.name+' · '+(a.text||'').length.toLocaleString('ar')+' حرف';bubble.append(file)}wrap.append(bubble);if(m.role==='gemini'||m.role==='gpt'){const actions=document.createElement('div');actions.className='actions';const copy=document.createElement('button');copy.className='mini';copy.textContent='📋 نسخ البرومبت';copy.onclick=()=>navigator.clipboard?.writeText(m.text).then(()=>toast('تم النسخ.')).catch(()=>toast('تعذّر النسخ.'));const save=document.createElement('button');save.className='mini';save.textContent='💾 حفظ (.md)';save.onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([`# ${sender.text}\n\n${m.text}\n`],{type:'text/markdown;charset=utf-8'}));a.download=`council-${m.role}-${(m.time||'').slice(0,10)}.md`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};actions.append(copy,save);wrap.append(actions)}row.append(wrap);chat.append(row)}const status=snapshot?.status||'IDLE';$('#led').classList.toggle('off',!['RUNNING','COMPLETED'].includes(status));$('#connection').textContent=status==='RUNNING'?(snapshot.retryIn?`انتظار إعادة المحاولة: ${snapshot.retryIn} ث`:'المستشاران يناقشان المهمة…'):status==='PAUSED'?'متوقف مؤقتًا':status==='COMPLETED'?'اكتملت المهمة · بانتظار التوجيه':'جاهز';$('#connection').classList.toggle('retry',!!snapshot.retryIn);$('#counter').textContent=status==='RUNNING'?`الدور ${snapshot.turns} · الحد ${snapshot.settings.maxTurns}`:'';$('#pauseBtn').disabled=['IDLE','COMPLETED'].includes(status);$('#pauseLabel').textContent=status==='PAUSED'?'استمرار':'إيقاف مؤقت';$('#pauseBtn').firstChild.textContent=status==='PAUSED'?'▶ ':'⏸ ';bottom(false)}async function refresh(){try{const next=await api('/api/state');const encoded=JSON.stringify(next);snapshot=next;if(encoded!==lastStateJSON){lastStateJSON=encoded;render()}}catch(e){if(!$('#authModal').classList.contains('show'))$('#connection').textContent=e.message}}async function poll(){await refresh()}async function upload(file,purpose){const form=new FormData();form.append('file',file);const result=await api('/api/upload?purpose='+purpose,{method:'POST',body:form});return result}$('#loginBtn').onclick=async()=>{const pin=$('#loginPin').value;try{const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});const d=await r.json();if(!r.ok)throw Error(d.detail||'PIN غير صحيح');sessionStorage.setItem('appPin',pin);$('#authError').textContent='';close('authModal');await refresh()}catch(e){$('#authError').textContent=e.message}};$('#loginPin').onkeydown=e=>{if(e.key==='Enter')$('#loginBtn').click()};$('#sendBtn').onclick=async()=>{if(busy)return;const text=$('#prompt').value.trim();if(!text&&!pending.length)return;busy=true;$('#sendBtn').disabled=true;try{await api('/api/send',{method:'POST',body:JSON.stringify({text,attachments:pending})});$('#prompt').value='';$('#prompt').style.height='auto';pending=[];showPending();await refresh()}catch(e){toast(e.message)}finally{busy=false;$('#sendBtn').disabled=false}};$('#prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#sendBtn').click()}};$('#prompt').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};function showPending(){$('#pending').replaceChildren();pending.forEach((f,i)=>{const c=document.createElement('span');c.className='chip';c.textContent='📄 '+f.name+' ('+f.text.length.toLocaleString('ar')+' حرف)';c.title='اضغط للحذف';c.onclick=()=>{pending.splice(i,1);showPending()};$('#pending').append(c)})}$('#attachBtn').onclick=()=>$('#fileInput').click();$('#fileInput').onchange=async e=>{for(const file of e.target.files){try{const f=await upload(file,'chat');pending.push({name:f.name,text:f.text})}catch(err){toast(err.message)}}showPending();e.target.value=''};$('#pauseBtn').onclick=async()=>{try{if(snapshot?.status==='RUNNING')await api('/api/pause',{method:'POST'});else await api('/api/resume',{method:'POST'});await refresh()}catch(e){toast(e.message)}};$('#clearBtn').onclick=()=>open('confirmModal');$('#confirmClear').onclick=async()=>{try{await api('/api/messages',{method:'DELETE'});close('confirmModal');await refresh()}catch(e){toast(e.message)}};$('#settingsBtn').onclick=()=>{const s=snapshot?.settings||{};$('#provider').value=s.provider||'openai';$('#model').value=s.model||'gpt-4o-mini';$('#delay').value=s.delay??4;$('#delayLabel').textContent=$('#delay').value;$('#maxTurns').value=s.maxTurns||12;$('#geminiKey').value='';$('#secondKey').value='';$('#newPin').value='';$('#removePin').checked=false;open('settingsModal')};$('#delay').oninput=()=>$('#delayLabel').textContent=$('#delay').value;$('#provider').onchange=()=>{if($('#provider').value==='openrouter'&&$('#model').value==='gpt-4o-mini')$('#model').value='openai/gpt-oss-20b:free';if($('#provider').value==='openai'&&$('#model').value.includes(':free'))$('#model').value='gpt-4o-mini'};$('#saveSettings').onclick=async()=>{try{const result=await api('/api/settings',{method:'POST',body:JSON.stringify({gemini_key:$('#geminiKey').value,second_provider:$('#provider').value,second_key:$('#secondKey').value,second_model:$('#model').value,turn_delay:Number($('#delay').value),max_turns:Number($('#maxTurns').value),pin:$('#newPin').value,remove_pin:$('#removePin').checked})});if($('#newPin').value){sessionStorage.setItem('appPin',$('#newPin').value)}if($('#removePin').checked)sessionStorage.removeItem('appPin');close('settingsModal');toast('تم حفظ الإعدادات.');await refresh()}catch(e){toast(e.message)}};$('#memoryBtn').onclick=()=>{const m=snapshot?.memory||{};memoryFilename=m.name||'';$('#memoryText').value=m.text||'';$('#memoryName').textContent=memoryFilename?'المرجع: '+memoryFilename:'';open('memoryModal')};$('#memoryFile').onchange=async e=>{const f=e.target.files[0];if(f){try{const result=await upload(f,'memory');$('#memoryText').value=result.text;memoryFilename=result.name;$('#memoryName').textContent='تم استخراج '+result.text.length.toLocaleString('ar')+' حرف من '+result.name;await refresh()}catch(err){toast(err.message)}}e.target.value=''};$('#saveMemory').onclick=async()=>{try{await api('/api/memory',{method:'POST',body:JSON.stringify({text:$('#memoryText').value,name:memoryFilename})});close('memoryModal');toast('حُفظت ذاكرة المشاريع.');await refresh()}catch(e){toast(e.message)}};$('#deleteMemory').onclick=async()=>{try{await api('/api/memory',{method:'POST',body:JSON.stringify({text:'',name:''})});$('#memoryText').value='';await refresh();toast('حُذفت الذاكرة.')}catch(e){toast(e.message)}};$('#themeBtn').onclick=()=>{document.body.classList.toggle('dark');localStorage.setItem('councilTheme',document.body.classList.contains('dark')?'dark':'light');$('#themeBtn').textContent=document.body.classList.contains('dark')?'☀':'☾'};if(localStorage.getItem('councilTheme')==='dark'){document.body.classList.add('dark');$('#themeBtn').textContent='☀'}document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.backdrop.show').forEach(m=>{if(m.id!=='authModal')m.classList.remove('show')})});refresh().then(()=>bottom(false));setInterval(poll,2000)})();
+</script></body></html>'''
