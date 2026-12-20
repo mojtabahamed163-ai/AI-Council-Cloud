@@ -322,7 +322,7 @@ async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]
         else:
             contents.append({"role": role, "parts": [content]})
     system = GEMINI_PERSONA + memory_context()
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
     response = await client.post(
         url,
         params={"key": values["gemini_key"]},
