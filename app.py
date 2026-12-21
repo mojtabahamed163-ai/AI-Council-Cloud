@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import io
@@ -15,12 +17,20 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
+import arabic_reshaper
+from bidi.algorithm import get_display
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(APP_DIR / "data"))).expanduser()
@@ -29,6 +39,10 @@ DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "chat_state.db"))).expanduser
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 DB_LOCK = threading.RLock()
 OPENAI_MODEL = "gpt-4o-mini"
+IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+FULL_MEMORY_PDF_NAME = "ذاكرة_المشاريع_وبراءات_الاختراع_الشاملة.pdf"
+FULL_MEMORY_MD_NAME = "ذاكرة_المشاريع_وبراءات_الاختراع_الشاملة.md"
 
 GEMINI_PERSONA = (
     "أنت Gemini، المبتكر العملي والمعماري التنفيذي وقائد المجلس. صمّم حلولًا عملية ومعمارية قابلة للتنفيذ، "
@@ -265,6 +279,55 @@ async def require_auth(x_app_pin: str | None = Header(default=None, alias="X-App
     authorize(x_app_pin)
 
 
+def is_image_attachment(attachment: dict[str, Any]) -> bool:
+    return str(attachment.get("kind", "")).lower() == "image"
+
+
+def image_data_parts(attachment: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (mime type, raw base64, data URL) after validating an image attachment."""
+    mime = str(attachment.get("mimeType") or attachment.get("mime_type") or "").lower()
+    data_url = str(attachment.get("dataUrl") or attachment.get("data_url") or "")
+    if not data_url.startswith("data:") or ";base64," not in data_url:
+        raise HTTPException(status_code=422, detail="صيغة الصورة المرفقة غير صالحة.")
+    header, encoded = data_url.split(",", 1)
+    header_mime = header[5:].split(";", 1)[0].lower()
+    mime = mime or header_mime
+    if mime != header_mime or mime not in IMAGE_MIME_TYPES:
+        raise HTTPException(status_code=415, detail="الصور المدعومة: PNG وJPG وJPEG وWEBP.")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise HTTPException(status_code=422, detail="تعذّر قراءة Base64 للصورة المرفقة.") from exc
+    if not raw:
+        raise HTTPException(status_code=422, detail="الصورة المرفقة فارغة.")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="الحد الأقصى لحجم الصورة 8 ميغابايت.")
+    return mime, encoded, data_url
+
+
+def validate_attachments(attachments: Any) -> list[dict[str, str]]:
+    if not isinstance(attachments, list) or len(attachments) > 10:
+        raise HTTPException(status_code=422, detail="عدد المرفقات غير صالح.")
+    normalized: list[dict[str, str]] = []
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            raise HTTPException(status_code=422, detail="صيغة المرفق غير صالحة.")
+        item = {str(key): str(value) for key, value in attachment.items() if value is not None}
+        if is_image_attachment(item):
+            mime, _, data_url = image_data_parts(item)
+            item["kind"] = "image"
+            item["mimeType"] = mime
+            item["dataUrl"] = data_url
+            item.pop("data_url", None)
+            item["text"] = ""
+        else:
+            item["kind"] = "file"
+            if len(item.get("text", "")) > 1_000_000:
+                raise HTTPException(status_code=413, detail="مرفق يتجاوز مليون حرف.")
+        normalized.append(item)
+    return normalized
+
+
 class SendBody(BaseModel):
     text: str = Field(default="", max_length=100_000)
     attachments: list[dict[str, str]] = Field(default_factory=list, max_length=10)
@@ -343,19 +406,32 @@ def memory_context() -> str:
 def history_text(message: dict[str, Any]) -> str:
     body = message["text"]
     for attachment in message.get("attachments", []):
-        body += f"\n\n[محتوى الملف المرفق: {attachment.get('name','')}]\n{attachment.get('text','')}\n[نهاية الملف]"
+        if is_image_attachment(attachment):
+            body += f"\n\n[صورة مرفقة: {attachment.get('name', '')} | {attachment.get('mimeType', '')}]"
+        else:
+            body += f"\n\n[محتوى الملف المرفق: {attachment.get('name','')}]\n{attachment.get('text','')}\n[نهاية الملف]"
     return body
+
+
+def image_parts_for_message(message: dict[str, Any]) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for attachment in message.get("attachments", []):
+        if is_image_attachment(attachment):
+            mime, encoded, _ = image_data_parts(attachment)
+            parts.append({"inlineData": {"mimeType": mime, "data": encoded}})
+    return parts
 
 
 async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
     contents: list[dict[str, Any]] = []
     for message in history:
         role = "user" if message["role"] == "user" else "model"
-        content = {"text": f"[{message['role']}]\n{history_text(message)}"}
+        parts: list[dict[str, Any]] = [{"text": f"[{message['role']}]\n{history_text(message)}"}]
+        parts.extend(image_parts_for_message(message))
         if contents and contents[-1]["role"] == role:
-            contents[-1]["parts"].append(content)
+            contents[-1]["parts"].extend(parts)
         else:
-            contents.append({"role": role, "parts": [content]})
+            contents.append({"role": role, "parts": parts})
     system = GEMINI_PERSONA + memory_context()
     url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
     response = await client.post(
@@ -381,12 +457,19 @@ def openai_api_key() -> str:
 
 
 async def request_second(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
-    messages: list[dict[str, str]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": GPT_PERSONA + memory_context()}
     ]
     for message in history:
         role = "user" if message["role"] == "user" else "assistant"
-        messages.append({"role": role, "content": f"[{message['role']}]\n{history_text(message)}"})
+        content: Any = f"[{message['role']}]\n{history_text(message)}"
+        image_attachments = [a for a in message.get("attachments", []) if is_image_attachment(a)]
+        if image_attachments:
+            content = [{"type": "text", "text": content}]
+            for attachment in image_attachments:
+                _, _, data_url = image_data_parts(attachment)
+                content.append({"type": "image_url", "image_url": {"url": data_url, "detail": "auto"}})
+        messages.append({"role": role, "content": content})
     headers = {"Authorization": f"Bearer {openai_api_key()}"}
     response = await client.post(
         "https://api.openai.com/v1/chat/completions",
@@ -512,6 +595,208 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="مجلس الفريق التنفيذي", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
+def role_label(role: str) -> str:
+    return {
+        "user": "المؤسس والقائد",
+        "gemini": "Gemini — المستشار المبتكر العملي",
+        "gpt": "ChatGPT — المدقق الأمني والتجاري",
+        "system": "النظام",
+    }.get(role, role)
+
+
+def build_full_memory_markdown(include_image_data: bool = True) -> str:
+    values = get_values()
+    memory_text = values.get("memory_text", "")
+    memory_name = values.get("memory_name", "")
+    today = datetime.now().astimezone().strftime("%Y-%m-%d")
+    lines = [
+        "# ذاكرة المشاريع وبراءات الاختراع الشاملة",
+        "",
+        "> ملف موحّد يجمع الذاكرة السابقة وسجل الجلسة الحالية دون إسقاط النصوص الأصلية.",
+        "",
+        "## الذاكرة السابقة للمشاريع المدمجة",
+        "",
+    ]
+    if memory_name:
+        lines.extend([f"**اسم مرجع الذاكرة:** {memory_name}", ""])
+    lines.extend([memory_text, "", f"## مستجدات الجلسة الحالية (بتاريخ اليوم — {today})", ""])
+    messages = read_messages()
+    if not messages:
+        lines.append("لا توجد رسائل في الجلسة الحالية.")
+    for index, message in enumerate(messages, start=1):
+        lines.extend([
+            f"### {index}. {role_label(message['role'])}",
+            f"**الوقت:** {message.get('time', '')}",
+            "",
+            message.get("text", ""),
+            "",
+        ])
+        for attachment in message.get("attachments", []):
+            if is_image_attachment(attachment):
+                name = attachment.get("name", "صورة")
+                mime = attachment.get("mimeType", "")
+                lines.extend([f"**صورة مرفقة:** {name} ({mime})", ""])
+                if include_image_data:
+                    lines.extend(["```text", attachment.get("dataUrl", ""), "```", ""])
+            else:
+                lines.extend([
+                    f"**محتوى الملف المرفق: {attachment.get('name', '')}**",
+                    "",
+                    attachment.get("text", ""),
+                    "",
+                    "_نهاية الملف المرفق_",
+                    "",
+                ])
+        discussion = message.get("discussionLog") or []
+        if discussion:
+            lines.extend(["#### سجل نقاش المجلس المرتبط بالنتيجة", ""])
+            for entry in discussion:
+                lines.extend([
+                    f"**{role_label(entry.get('role', ''))}:**",
+                    "",
+                    entry.get("text", ""),
+                    "",
+                ])
+        lines.append("---")
+        lines.append("")
+    return "\n".join(lines)
+
+
+_pdf_font_name = "CouncilArabic"
+
+
+def pdf_font_path() -> str:
+    candidates = [
+        os.getenv("COUNCIL_PDF_FONT", ""),
+        str(APP_DIR / "assets" / "NotoSansArabic-Regular.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    raise RuntimeError("لم يُعثر على خط عربي صالح لإنشاء PDF.")
+
+
+def rtl_display(value: str) -> str:
+    return get_display(arabic_reshaper.reshape(str(value)), base_dir="R")
+
+
+def rtl_wrapped_lines(value: str, font_size: float, max_width: float) -> list[str]:
+    lines: list[str] = []
+    for raw in str(value).split("\n"):
+        if not raw:
+            lines.append("")
+            continue
+        words = raw.split(" ")
+        current = ""
+        for word in words:
+            candidate = word if not current else f"{current} {word}"
+            if pdfmetrics.stringWidth(rtl_display(candidate), _pdf_font_name, font_size) <= max_width:
+                current = candidate
+                continue
+            if current:
+                lines.append(current)
+            current = word
+            if pdfmetrics.stringWidth(rtl_display(current), _pdf_font_name, font_size) > max_width:
+                chunk = ""
+                for character in current:
+                    if pdfmetrics.stringWidth(rtl_display(chunk + character), _pdf_font_name, font_size) <= max_width:
+                        chunk += character
+                    else:
+                        if chunk:
+                            lines.append(chunk)
+                        chunk = character
+                current = chunk
+        lines.append(current)
+    return lines
+
+
+def build_full_memory_pdf(markdown: str) -> bytes:
+    font_path = pdf_font_path()
+    if _pdf_font_name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(_pdf_font_name, font_path))
+    stream = io.BytesIO()
+    document = canvas.Canvas(stream, pagesize=A4)
+    width, height = A4
+    left = 18 * mm
+    right = width - 18 * mm
+    top = height - 18 * mm
+    bottom = 18 * mm
+    y = top
+
+    def draw_block(value: str, size: float = 10, leading: float | None = None, center: bool = False, color: tuple[float, float, float] = (0.10, 0.14, 0.22)) -> None:
+        nonlocal y
+        leading = leading or size * 1.65
+        document.setFont(_pdf_font_name, size)
+        document.setFillColorRGB(*color)
+        for logical_line in rtl_wrapped_lines(value, size, right - left):
+            if y < bottom + leading:
+                document.showPage()
+                document.setFont(_pdf_font_name, size)
+                document.setFillColorRGB(*color)
+                y = top
+            visual = rtl_display(logical_line)
+            if center:
+                document.drawCentredString(width / 2, y, visual)
+            else:
+                document.drawRightString(right, y, visual)
+            y -= leading
+
+    for line in markdown.splitlines():
+        if line.startswith("# "):
+            draw_block(line[2:], size=18, leading=26, center=True, color=(0.20, 0.24, 0.55))
+            y -= 4
+        elif line.startswith("## "):
+            if y < bottom + 60:
+                document.showPage()
+                y = top
+            draw_block(line[3:], size=14, leading=21, color=(0.13, 0.25, 0.48))
+            y -= 4
+        elif line.startswith("### "):
+            draw_block(line[4:], size=12, leading=18, color=(0.08, 0.37, 0.34))
+        elif line.startswith("#### "):
+            draw_block(line[5:], size=11, leading=17, color=(0.28, 0.28, 0.38))
+        elif line == "---":
+            if y < bottom + 20:
+                document.showPage()
+                y = top
+            document.setStrokeColorRGB(0.78, 0.81, 0.88)
+            document.line(left, y, right, y)
+            y -= 12
+        elif line.startswith("> "):
+            draw_block(line[2:], size=9, leading=15, color=(0.38, 0.43, 0.52))
+        elif line.startswith("**") and line.endswith("**"):
+            draw_block(line.replace("**", ""), size=9.5, leading=15, color=(0.23, 0.28, 0.39))
+        elif line.startswith("```") or line.startswith("_"):
+            draw_block(line.strip("_"), size=8.5, leading=14, color=(0.34, 0.38, 0.46))
+        else:
+            draw_block(line, size=10, leading=16)
+    document.save()
+    return stream.getvalue()
+
+
+@app.get("/api/full-memory", dependencies=[Depends(require_auth)])
+async def export_full_memory(format: str = "pdf") -> Response:
+    requested = format.lower().strip()
+    if requested == "md":
+        markdown = build_full_memory_markdown(include_image_data=True)
+        return PlainTextResponse(
+            markdown,
+            media_type="text/markdown",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(FULL_MEMORY_MD_NAME)}"},
+        )
+    if requested != "pdf":
+        raise HTTPException(status_code=422, detail="format يجب أن يكون pdf أو md.")
+    markdown = build_full_memory_markdown(include_image_data=False)
+    pdf = build_full_memory_pdf(markdown)
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(FULL_MEMORY_PDF_NAME)}"},
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home() -> HTMLResponse:
     return HTMLResponse(PAGE)
@@ -580,6 +865,7 @@ async def restore_backup(payload: BackupBody) -> dict[str, Any]:
         discussion = item.get("discussionLog", [])
         if len(text) > 1_000_000 or not isinstance(attachments, list) or not isinstance(discussion, list):
             raise HTTPException(status_code=413, detail="تحتوي النسخة على رسالة أو مرفقات بحجم غير صالح.")
+        attachments = validate_attachments(attachments)
         if len(json.dumps(attachments, ensure_ascii=False)) > 12_000_000 or len(json.dumps(discussion, ensure_ascii=False)) > 12_000_000:
             raise HTTPException(status_code=413, detail="حجم سجل الرسالة يتجاوز الحد المسموح.")
         first = attachments[0] if attachments and isinstance(attachments[0], dict) else {}
@@ -613,14 +899,11 @@ async def restore_backup(payload: BackupBody) -> dict[str, Any]:
 @app.post("/api/send", dependencies=[Depends(require_auth)])
 async def send_message(payload: SendBody) -> dict[str, str]:
     await cancel_worker()
-    text = payload.text.strip()
-    attachments = payload.attachments
-    for file in attachments:
-        if len(file.get("text", "")) > 1_000_000:
-            raise HTTPException(status_code=413, detail="مرفق يتجاوز مليون حرف.")
-    if not text and not attachments:
+    text = payload.text
+    attachments = validate_attachments(payload.attachments)
+    if not text.strip() and not attachments:
         raise HTTPException(status_code=400, detail="اكتب رسالة أو أرفق ملفًا.")
-    if not text:
+    if not text.strip():
         text = "يرجى مراجعة الملفات المرفقة."
     insert_message("user", text, attachments=attachments)
     set_values({"task_turns": "0", "next_speaker": "gemini", "retry_in": "0"})
@@ -711,14 +994,15 @@ async def upload_file(file: UploadFile = File(...), purpose: str = "chat") -> di
 
 PAGE = r'''<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101827"><title>مجلس الفريق التنفيذي</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet"><style>
-:root{--bg:#eef2f7;--surface:#fff;--panel:#f7f9fc;--text:#182235;--muted:#748097;--line:#e1e7f0;--accent:#5d63e8;--soft:#eeefff;--user:#253147;--userText:#fff;--shadow:0 12px 35px #12203c12;--green:#07866d;--blue:#3888ec;--danger:#da5263}body.dark{--bg:#0e1522;--surface:#151e2d;--panel:#1b2637;--text:#eaf0f8;--muted:#9aa8bd;--line:#2b394d;--accent:#a5a8ff;--soft:#292c51;--user:#29374b;--userText:#fff;--shadow:0 12px 35px #0003;--green:#52d5b3;--blue:#7cb0ff;--danger:#ff8794}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Cairo,system-ui,sans-serif;font-style:normal;min-height:100vh}.app{max-width:1120px;margin:auto;min-height:100vh;padding:18px;display:flex;flex-direction:column}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 17px;border:1px solid var(--line);border-radius:19px;background:var(--surface);box-shadow:var(--shadow)}.brand{display:flex;align-items:center;gap:10px}.mark{display:grid;place-items:center;width:42px;height:42px;border-radius:14px;color:white;background:linear-gradient(140deg,#7376f4,#4e54c9);font-size:21px;font-weight:800}.brand h1{margin:0;font-size:16px}.brand p{margin:0;color:var(--muted);font-size:10px}.tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.btn{border:1px solid var(--line);background:var(--surface);color:var(--text);padding:8px 11px;border-radius:10px;font:700 11px Cairo;cursor:pointer}.btn:hover{border-color:var(--accent)}.btn.primary{background:var(--accent);border-color:var(--accent);color:white}.btn.danger{color:var(--danger)}.icon{font-size:16px;min-width:36px}.line{display:flex;justify-content:space-between;align-items:center;padding:10px 5px;color:var(--muted);font-size:10px}.led{display:inline-block;width:8px;height:8px;border-radius:50%;background:#20b890;margin-left:7px}.led.off{background:#eca73a}.room{flex:1;min-height:390px;max-height:calc(100vh - 245px);overflow:auto;scroll-behavior:smooth;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:22px clamp(13px,4vw,42px)}.welcome{min-height:340px;display:grid;place-items:center;text-align:center}.welcome div{max-width:480px}.welcome .big{font-size:36px;background:var(--soft);display:grid;place-items:center;width:68px;height:68px;border-radius:21px;margin:0 auto 12px;color:var(--accent)}.welcome h2{font-size:20px;margin:6px}.welcome p{font-size:12px;line-height:1.9;color:var(--muted)}.row{display:flex;gap:9px;margin:0 0 18px;align-items:flex-start}.row.user{justify-content:flex-start}.row.gemini,.row.gpt{justify-content:flex-end}.row.system{justify-content:center}.avatar{width:32px;height:32px;flex:0 0 32px;border-radius:11px;color:white;display:grid;place-items:center;font-size:10px;font-weight:800;margin-top:16px}.avatar.gemini{background:linear-gradient(135deg,#4ca6ff,#5675ea)}.avatar.gpt{background:linear-gradient(135deg,#34bc90,#07866d)}.wrap{max-width:min(80%,720px);min-width:100px}.sender{font-size:10px;color:var(--muted);font-weight:800;margin:0 4px 5px}.bubble{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:11px 14px;font-size:17px;line-height:1.75;font-style:normal;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 3px 10px #12203c08}.user .bubble{background:var(--user);color:var(--userText);border-color:transparent;border-radius:15px 4px 15px 15px}.gemini .bubble{border-right:3px solid var(--blue);border-radius:4px 15px 15px 15px}.gpt .bubble{border-right:3px solid var(--green);border-radius:4px 15px 15px 15px}.bubble pre{direction:ltr;text-align:left;white-space:pre;overflow:auto;background:#101827;color:#e7efff;border-radius:9px;padding:12px;font:13px/1.7 ui-monospace,monospace}.discussion{margin-top:10px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--surface)}.discussion summary{list-style:none;cursor:pointer;padding:10px 12px;color:var(--accent);font-size:10px;font-weight:800}.discussion summary::-webkit-details-marker{display:none}.discussion summary:after{content:'⌄';float:left;font-size:15px}.discussion[open] summary:after{content:'⌃'}.discussion-log{padding:4px 10px 10px;border-top:1px solid var(--line)}.discussion-entry{margin-top:9px;border-radius:10px;padding:9px 11px;font-size:16px;line-height:1.75;font-style:normal;white-space:pre-wrap;overflow-wrap:anywhere}.discussion-entry.gemini{background:color-mix(in srgb,var(--blue) 10%,var(--surface));border-right:3px solid var(--blue)}.discussion-entry.gpt{background:color-mix(in srgb,var(--green) 10%,var(--surface));border-right:3px solid var(--green)}.discussion-speaker{font-weight:800;margin-bottom:4px;color:var(--muted)}.file{display:block;margin-top:7px;border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:10px;color:var(--muted)}.system-pill{border:1px solid var(--line);background:var(--surface);color:var(--muted);border-radius:30px;padding:7px 13px;font-size:10px;text-align:center}.system-pill.ok{background:#e8faf4;border-color:#b7ebd8;color:#08785e}body.dark .system-pill.ok{background:#173b34;color:#83e2c7;border-color:#286454}.actions{display:flex;gap:6px;margin-top:7px}.mini{border:1px solid var(--line);border-radius:8px;padding:5px 8px;background:var(--surface);color:var(--muted);font:700 9px Cairo;cursor:pointer}.composer{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:17px;background:var(--surface);box-shadow:var(--shadow)}.pending{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}.chip{border:1px solid var(--line);border-radius:8px;padding:4px 8px;color:var(--muted);font-size:9px}.compose{display:flex;align-items:flex-end;gap:8px}.compose textarea{flex:1;resize:none;max-height:140px;min-height:40px;border:0;outline:0;background:transparent;color:var(--text);font:16px/1.75 Cairo;padding:7px}.attach{border:0;background:transparent;color:var(--muted);font-size:20px;padding:6px;cursor:pointer}.send{background:var(--accent);color:#fff;border:0;border-radius:12px;width:40px;height:40px;font-size:17px;cursor:pointer}.foot{text-align:center;color:var(--muted);font-size:9px;margin:8px}.backdrop{position:fixed;inset:0;background:#08101dcc;display:none;align-items:center;justify-content:center;padding:15px;z-index:5;backdrop-filter:blur(4px)}.backdrop.show{display:flex}.modal{width:min(100%,570px);max-height:90vh;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:19px;box-shadow:0 25px 80px #0004}.mh{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.mh h2{font-size:17px;margin:0}.close{border:0;background:var(--panel);color:var(--muted);border-radius:9px;width:31px;height:31px;font-size:18px;cursor:pointer}.field{margin:11px 0}.field label{display:block;font-size:11px;font-weight:800;margin-bottom:5px}.field input,.field textarea,.field select{width:100%;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--text);padding:9px 10px;font:11px Cairo}.field textarea{min-height:120px;resize:vertical}.field small,.note{color:var(--muted);font-size:9px;line-height:1.8}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.modalActions{display:flex;gap:7px;flex-wrap:wrap;margin-top:15px}.authMsg{color:var(--danger);font-size:10px}.hide{display:none!important}.typing{color:var(--muted);font-size:10px}.retry{color:#a16b11}.indicator{font-size:10px;color:var(--muted)}@media(max-width:680px){.app{padding:9px}.top{padding:10px;align-items:flex-start}.brand h1{font-size:13px}.brand p{font-size:8px}.tools{gap:4px;justify-content:flex-end}.btn{padding:7px 8px;font-size:9px}.tools .label{display:none}.room{min-height:320px;max-height:calc(100dvh - 222px);padding:14px 9px}.wrap{max-width:87%}.grid{grid-template-columns:1fr}.room .welcome{min-height:290px}.line{font-size:9px}}
+:root{--bg:#eef2f7;--surface:#fff;--panel:#f7f9fc;--text:#182235;--muted:#748097;--line:#e1e7f0;--accent:#5d63e8;--soft:#eeefff;--user:#253147;--userText:#fff;--shadow:0 12px 35px #12203c12;--green:#07866d;--blue:#3888ec;--danger:#da5263}body.dark{--bg:#0e1522;--surface:#151e2d;--panel:#1b2637;--text:#eaf0f8;--muted:#9aa8bd;--line:#2b394d;--accent:#a5a8ff;--soft:#292c51;--user:#29374b;--userText:#fff;--shadow:0 12px 35px #0003;--green:#52d5b3;--blue:#7cb0ff;--danger:#ff8794}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Cairo,system-ui,sans-serif;font-style:normal;min-height:100vh}.app{max-width:1120px;margin:auto;min-height:100vh;padding:18px;display:flex;flex-direction:column}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 17px;border:1px solid var(--line);border-radius:19px;background:var(--surface);box-shadow:var(--shadow)}.brand{display:flex;align-items:center;gap:10px}.mark{display:grid;place-items:center;width:42px;height:42px;border-radius:14px;color:white;background:linear-gradient(140deg,#7376f4,#4e54c9);font-size:21px;font-weight:800}.brand h1{margin:0;font-size:16px}.brand p{margin:0;color:var(--muted);font-size:10px}.tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap}.btn{border:1px solid var(--line);background:var(--surface);color:var(--text);padding:8px 11px;border-radius:10px;font:700 11px Cairo;cursor:pointer}.btn:hover{border-color:var(--accent)}.btn.primary{background:var(--accent);border-color:var(--accent);color:white}.btn.danger{color:var(--danger)}.icon{font-size:16px;min-width:36px}.line{display:flex;justify-content:space-between;align-items:center;padding:10px 5px;color:var(--muted);font-size:10px}.led{display:inline-block;width:8px;height:8px;border-radius:50%;background:#20b890;margin-left:7px}.led.off{background:#eca73a}.room{flex:1;min-height:390px;max-height:calc(100vh - 245px);overflow:auto;scroll-behavior:smooth;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:22px clamp(13px,4vw,42px)}.welcome{min-height:340px;display:grid;place-items:center;text-align:center}.welcome div{max-width:480px}.welcome .big{font-size:36px;background:var(--soft);display:grid;place-items:center;width:68px;height:68px;border-radius:21px;margin:0 auto 12px;color:var(--accent)}.welcome h2{font-size:20px;margin:6px}.welcome p{font-size:12px;line-height:1.9;color:var(--muted)}.row{display:flex;gap:9px;margin:0 0 18px;align-items:flex-start}.row.user{justify-content:flex-start}.row.gemini,.row.gpt{justify-content:flex-end}.row.system{justify-content:center}.avatar{width:32px;height:32px;flex:0 0 32px;border-radius:11px;color:white;display:grid;place-items:center;font-size:10px;font-weight:800;margin-top:16px}.avatar.gemini{background:linear-gradient(135deg,#4ca6ff,#5675ea)}.avatar.gpt{background:linear-gradient(135deg,#34bc90,#07866d)}.wrap{max-width:min(80%,720px);min-width:100px}.sender{font-size:10px;color:var(--muted);font-weight:800;margin:0 4px 5px}.bubble{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:11px 14px;font-size:17px;line-height:1.75;font-style:normal;white-space:pre-wrap;overflow-wrap:anywhere;box-shadow:0 3px 10px #12203c08}.user .bubble{background:var(--user);color:var(--userText);border-color:transparent;border-radius:15px 4px 15px 15px}.gemini .bubble{border-right:3px solid var(--blue);border-radius:4px 15px 15px 15px}.gpt .bubble{border-right:3px solid var(--green);border-radius:4px 15px 15px 15px}.bubble pre{direction:ltr;text-align:left;white-space:pre;overflow:auto;background:#101827;color:#e7efff;border-radius:9px;padding:12px;font:13px/1.7 ui-monospace,monospace}.discussion{margin-top:10px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--surface)}.discussion summary{list-style:none;cursor:pointer;padding:10px 12px;color:var(--accent);font-size:10px;font-weight:800}.discussion summary::-webkit-details-marker{display:none}.discussion summary:after{content:'⌄';float:left;font-size:15px}.discussion[open] summary:after{content:'⌃'}.discussion-log{padding:4px 10px 10px;border-top:1px solid var(--line)}.discussion-entry{margin-top:9px;border-radius:10px;padding:9px 11px;font-size:16px;line-height:1.75;font-style:normal;white-space:pre-wrap;overflow-wrap:anywhere}.discussion-entry.gemini{background:color-mix(in srgb,var(--blue) 10%,var(--surface));border-right:3px solid var(--blue)}.discussion-entry.gpt{background:color-mix(in srgb,var(--green) 10%,var(--surface));border-right:3px solid var(--green)}.discussion-speaker{font-weight:800;margin-bottom:4px;color:var(--muted)}.file{display:block;margin-top:7px;border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:10px;color:var(--muted)}.image-attachment{display:flex;align-items:center;gap:8px;margin-top:8px}.message-image{display:block;width:min(220px,100%);max-height:220px;object-fit:contain;border:1px solid var(--line);border-radius:10px;background:var(--panel)}.image-caption{font-size:10px;color:var(--muted);overflow-wrap:anywhere}.pending-card{display:flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:10px;padding:5px 7px;color:var(--muted);font-size:9px}.pending-card img{width:42px;height:42px;object-fit:cover;border-radius:7px}.pending-card button{border:0;background:transparent;color:var(--danger);cursor:pointer;font-size:15px;padding:1px 3px}.tools .full-memory .label{display:inline}.system-pill{border:1px solid var(--line);background:var(--surface);color:var(--muted);border-radius:30px;padding:7px 13px;font-size:10px;text-align:center}.system-pill.ok{background:#e8faf4;border-color:#b7ebd8;color:#08785e}body.dark .system-pill.ok{background:#173b34;color:#83e2c7;border-color:#286454}.actions{display:flex;gap:6px;margin-top:7px}.mini{border:1px solid var(--line);border-radius:8px;padding:5px 8px;background:var(--surface);color:var(--muted);font:700 9px Cairo;cursor:pointer}.composer{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:17px;background:var(--surface);box-shadow:var(--shadow)}.pending{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}.chip{border:1px solid var(--line);border-radius:8px;padding:4px 8px;color:var(--muted);font-size:9px}.compose{display:flex;align-items:flex-end;gap:8px}.compose textarea{flex:1;resize:none;max-height:140px;min-height:40px;border:0;outline:0;background:transparent;color:var(--text);font:16px/1.75 Cairo;padding:7px}.attach{border:0;background:transparent;color:var(--muted);font-size:20px;padding:6px;cursor:pointer}.send{background:var(--accent);color:#fff;border:0;border-radius:12px;width:40px;height:40px;font-size:17px;cursor:pointer}.foot{text-align:center;color:var(--muted);font-size:9px;margin:8px}.backdrop{position:fixed;inset:0;background:#08101dcc;display:none;align-items:center;justify-content:center;padding:15px;z-index:5;backdrop-filter:blur(4px)}.backdrop.show{display:flex}.modal{width:min(100%,570px);max-height:90vh;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:19px;box-shadow:0 25px 80px #0004}.mh{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.mh h2{font-size:17px;margin:0}.close{border:0;background:var(--panel);color:var(--muted);border-radius:9px;width:31px;height:31px;font-size:18px;cursor:pointer}.field{margin:11px 0}.field label{display:block;font-size:11px;font-weight:800;margin-bottom:5px}.field input,.field textarea,.field select{width:100%;border:1px solid var(--line);border-radius:9px;background:var(--panel);color:var(--text);padding:9px 10px;font:11px Cairo}.field textarea{min-height:120px;resize:vertical}.field small,.note{color:var(--muted);font-size:9px;line-height:1.8}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.modalActions{display:flex;gap:7px;flex-wrap:wrap;margin-top:15px}.authMsg{color:var(--danger);font-size:10px}.hide{display:none!important}.typing{color:var(--muted);font-size:10px}.retry{color:#a16b11}.indicator{font-size:10px;color:var(--muted)}@media(max-width:680px){.app{padding:9px}.top{padding:10px;align-items:flex-start}.brand h1{font-size:13px}.brand p{font-size:8px}.tools{gap:4px;justify-content:flex-end}.btn{padding:7px 8px;font-size:9px}.tools .label{display:none}.room{min-height:320px;max-height:calc(100dvh - 222px);padding:14px 9px}.wrap{max-width:87%}.grid{grid-template-columns:1fr}.room .welcome{min-height:290px}.line{font-size:9px}}
 </style></head><body><div class="app">
-<header class="top"><div class="brand"><div class="mark">م</div><div><h1>مجلس الفريق التنفيذي</h1><p>Gemini × ChatGPT · تعاون حتى اكتمال المهمة</p></div></div><nav class="tools"><button class="btn primary" id="pauseBtn">⏸ <span class="label" id="pauseLabel">إيقاف مؤقت</span></button><button class="btn" id="memoryBtn">🧠 <span class="label">ذاكرة المشاريع</span></button><button class="btn danger" id="clearBtn">🗑 <span class="label">مسح المحادثة</span></button><button class="btn icon" id="themeBtn" title="تبديل المظهر">☾</button><button class="btn icon" id="settingsBtn" title="الإعدادات">⚙</button></nav></header>
-<div class="line"><span><i id="led" class="led off"></i><span id="connection">جارٍ الاتصال…</span></span><span id="counter"></span></div><main id="chat" class="room" aria-live="polite"></main><section class="composer"><div id="pending" class="pending"></div><div class="compose"><button id="attachBtn" class="attach" title="إرفاق">📎</button><textarea id="prompt" rows="1" placeholder="اكتب المهمة أو السؤال…"></textarea><button id="sendBtn" class="send" title="إرسال">➤</button><input type="file" id="fileInput" accept=".pdf,.txt,.md,.json,.csv" multiple hidden></div></section><div class="foot">تُحفظ نسخة محلية للمحادثة والذاكرة والإعدادات الآمنة في هذا المتصفح، إضافةً إلى SQLite على الخادم.</div></div>
+<header class="top"><div class="brand"><div class="mark">م</div><div><h1>مجلس الفريق التنفيذي</h1><p>Gemini × ChatGPT · تعاون حتى اكتمال المهمة</p></div></div><nav class="tools"><button class="btn primary" id="pauseBtn">⏸ <span class="label" id="pauseLabel">إيقاف مؤقت</span></button><button class="btn" id="memoryBtn">🧠 <span class="label">ذاكرة المشاريع</span></button><button class="btn primary full-memory" id="exportFullMemory" title="تنزيل الذاكرة السابقة مع كامل سجل الجلسة">⬇ <span class="label">تصدير الذاكرة الشاملة</span></button><button class="btn danger" id="clearBtn">🗑 <span class="label">مسح المحادثة</span></button><button class="btn icon" id="themeBtn" title="تبديل المظهر">☾</button><button class="btn icon" id="settingsBtn" title="الإعدادات">⚙</button></nav></header>
+<div class="line"><span><i id="led" class="led off"></i><span id="connection">جارٍ الاتصال…</span></span><span id="counter"></span></div><main id="chat" class="room" aria-live="polite"></main><section class="composer"><div id="pending" class="pending"></div><div class="compose"><button id="attachBtn" class="attach" title="إرفاق">📎</button><textarea id="prompt" rows="1" placeholder="اكتب المهمة أو السؤال…"></textarea><button id="sendBtn" class="send" title="إرسال">➤</button><input type="file" id="fileInput" accept=".pdf,.txt,.md,.json,.csv,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple hidden></div></section><div class="foot">تُحفظ نسخة محلية للمحادثة والذاكرة والإعدادات الآمنة في هذا المتصفح، إضافةً إلى SQLite على الخادم.</div></div>
 <div class="backdrop" id="authModal"><div class="modal" style="max-width:370px"><div class="mh"><h2>🔐 دخول الغرفة</h2></div><p class="note">أدخل PIN للوصول إلى المحادثة.</p><div class="field"><label for="loginPin">PIN / كلمة المرور</label><input id="loginPin" type="password" autocomplete="current-password"></div><div id="authError" class="authMsg"></div><div class="modalActions"><button class="btn primary" id="loginBtn">دخول</button></div></div></div>
 <div class="backdrop" id="settingsModal"><div class="modal"><div class="mh"><h2>⚙ إعدادات الفريق</h2><button class="close" data-close="settingsModal">×</button></div><div class="field"><label for="geminiKey">Gemini API Key</label><input id="geminiKey" type="password" placeholder="اتركه فارغًا للإبقاء على المفتاح الحالي" autocomplete="off"></div><div class="field"><label>المستشار الثاني</label><div class="note">اتصال مباشر مع OpenAI API الرسمي. المفتاح محفوظ كمتغير Render سري: <code>OPENAI_API_KEY</code>، والنموذج الثابت: <code>gpt-4o-mini</code>.</div></div><div class="grid"><div class="field"><label for="delay">التأخير بين الأدوار: <span id="delayLabel">4</span> ث</label><input id="delay" type="range" min="0" max="30" value="4"></div><div class="field"><label for="maxTurns">الحد الأقصى للأدوار (1–30)</label><input id="maxTurns" type="number" min="1" max="30" value="12"></div></div><hr style="border:0;border-top:1px solid var(--line)"><div class="field"><label for="newPin">PIN اختياري لحماية الغرفة</label><input id="newPin" type="password" placeholder="4 أحرف على الأقل؛ اتركه فارغًا للإبقاء عليه"></div><label class="note"><input id="removePin" type="checkbox"> إزالة PIN الحالي</label><p class="note">يُحفظ مفتاح Gemini في قاعدة بيانات التطبيق. يُقرأ مفتاح OpenAI من OPENAI_API_KEY كسرّ في Render ولا يُحفظ في SQLite. لتأمين الخدمة، أضف APP_PIN إلى أسرار المنصة.</p><hr style="border:0;border-top:1px solid var(--line)"><div class="field"><label>نسخ المحادثة والذاكرة</label><div class="modalActions"><button class="btn" id="exportBackup">تنزيل نسخة JSON</button><button class="btn" id="importBackup">استعادة نسخة JSON</button><input id="backupFile" type="file" accept=".json,application/json" hidden></div><small>تتضمن المحادثات وذاكرة المشاريع وإعدادات الأدوار، ولا تتضمن مفاتيح API أو PIN.</small></div><div class="modalActions"><button class="btn primary" id="saveSettings">حفظ الإعدادات</button><button class="btn" data-close="settingsModal">إغلاق</button></div></div></div>
-<div class="backdrop" id="memoryModal"><div class="modal"><div class="mh"><h2>🧠 ذاكرة المشاريع</h2><button class="close" data-close="memoryModal">×</button></div><div class="field"><label for="memoryFile">استيراد مرجع PDF أو TXT أو MD أو JSON</label><input id="memoryFile" type="file" accept=".pdf,.txt,.md,.json"></div><div class="field"><label for="memoryText">النص الدائم</label><textarea id="memoryText" placeholder="قواعد المشروع وتفضيلاتك وسياقه…"></textarea></div><div id="memoryName" class="note"></div><div class="modalActions"><button class="btn primary" id="saveMemory">حفظ الذاكرة</button><button class="btn danger" id="deleteMemory">حذف الذاكرة</button><button class="btn" data-close="memoryModal">إغلاق</button></div></div></div>
+<div class="backdrop" id="memoryModal"><div class="modal"><div class="mh"><h2>🧠 ذاكرة المشاريع</h2><button class="close" data-close="memoryModal">×</button></div><div class="field"><label for="memoryFile">استيراد مرجع PDF أو TXT أو MD أو JSON</label><input id="memoryFile" type="file" accept=".pdf,.txt,.md,.json"></div><div class="field"><label for="memoryText">النص الدائم</label><textarea id="memoryText" placeholder="قواعد المشروع وتفضيلاتك وسياقه…"></textarea></div><div id="memoryName" class="note"></div><div class="modalActions"><button class="btn primary" id="saveMemory">حفظ الذاكرة</button><button class="btn danger" id="deleteMemory">حذف الذاكرة</button><button class="btn" id="exportFullMemoryMd">تنزيل الذاكرة الشاملة (.md)</button><button class="btn" data-close="memoryModal">إغلاق</button></div></div></div>
 <div class="backdrop" id="confirmModal"><div class="modal" style="max-width:390px"><div class="mh"><h2>مسح المحادثة؟</h2><button class="close" data-close="confirmModal">×</button></div><p class="note">سيُحذف سجل الرسائل وحالة المهمة. لن تُحذف الإعدادات أو ذاكرة المشاريع.</p><div class="modalActions"><button class="btn danger" id="confirmClear">نعم، امسح</button><button class="btn" data-close="confirmModal">إلغاء</button></div></div></div>
 <script>
-(()=>{'use strict';const $=s=>document.querySelector(s),chat=$('#chat');let snapshot=null,pending=[],busy=false,memoryFilename='',lastStateJSON='',localBackupWarning=false;const LOCAL_BACKUP_KEY='aiCouncilCloudBackupV1';function readLocalBackup(){try{return JSON.parse(localStorage.getItem(LOCAL_BACKUP_KEY)||'null')}catch{return null}}function saveLocalBackup(state){const backup={format:'ai-council-backup',version:1,storageId:state.storageId,messages:state.messages,memory:state.memory,settings:{delay:state.settings.delay,maxTurns:state.settings.maxTurns}};try{const previous=readLocalBackup();if(previous&&JSON.stringify({storageId:previous.storageId,messages:previous.messages,memory:previous.memory,settings:previous.settings})===JSON.stringify({storageId:backup.storageId,messages:backup.messages,memory:backup.memory,settings:backup.settings}))return;backup.savedAt=new Date().toISOString();localStorage.setItem(LOCAL_BACKUP_KEY,JSON.stringify(backup))}catch{if(!localBackupWarning){localBackupWarning=true;toast('تعذّر حفظ نسخة المتصفح؛ قد تكون مساحة التخزين ممتلئة. نزّل نسخة JSON للاحتفاظ بنسخة خارجية.')}}}function hasBackupData(b){return !!(b&&((b.messages||[]).length||(b.memory&&b.memory.text)))}const api=async(url,options={})=>{const headers={...(options.headers||{}),'X-App-PIN':sessionStorage.getItem('appPin')||''};if(options.body&&!(options.body instanceof FormData))headers['Content-Type']='application/json';const r=await fetch(url,{...options,headers});if(r.status===401&&url!='/api/auth'){open('authModal');throw Error('يلزم إدخال PIN.')}let data={};try{data=await r.json()}catch{}if(!r.ok)throw Error(data.detail||`HTTP ${r.status}`);return data};function open(id){$('#'+id).classList.add('show')}function close(id){$('#'+id).classList.remove('show')}document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>close(b.dataset.close));document.querySelectorAll('.backdrop').forEach(m=>m.addEventListener('click',e=>{if(e.target===m&&m.id!=='authModal')m.classList.remove('show')}));function toast(t){const n=document.createElement('div');n.textContent=t;Object.assign(n.style,{position:'fixed',bottom:'22px',left:'50%',transform:'translateX(-50%)',background:'var(--text)',color:'var(--surface)',padding:'9px 15px',borderRadius:'10px',zIndex:20,fontSize:'11px'});document.body.append(n);setTimeout(()=>n.remove(),3200)}function bottom(smooth=false){requestAnimationFrame(()=>chat.scrollTo({top:chat.scrollHeight,behavior:smooth?'smooth':'instant'}))}function addText(el,text){const parts=String(text||'').split(/```[\w-]*\n?([\s\S]*?)```/g);for(let i=0;i<parts.length;i++){if(i%2===0){const span=document.createElement('span');span.textContent=parts[i];el.append(span)}else{const pre=document.createElement('pre');pre.textContent=parts[i].replace(/\n$/,'');el.append(pre)}}}function render(){const nearBottom=chat.scrollHeight-chat.scrollTop-chat.clientHeight<80;chat.replaceChildren();if(!snapshot?.messages?.length){const w=document.createElement('div');w.className='welcome';w.innerHTML='<div><div class="big">✧</div><h2>مرحبًا بك في مجلسك التنفيذي</h2><p>أرسل مهمة، وسيناقشها المستشار المبتكر والمدقق حتى اكتمالها. يواصل الخادم العمل ما دامت منصة الاستضافة تشغّل التطبيق.</p></div>';chat.append(w)}else for(const m of snapshot.messages){const row=document.createElement('div');row.className='row '+m.role;if(m.role==='system'){const pill=document.createElement('div');pill.className='system-pill'+(m.success?' ok':'');pill.textContent=m.text;row.append(pill);chat.append(row);continue}if(m.role==='gemini'||m.role==='gpt'){const av=document.createElement('div');av.className='avatar '+m.role;av.textContent=m.role==='gemini'?'✦':'GPT';row.append(av)}const wrap=document.createElement('div');wrap.className='wrap';const sender=document.createElement('div');sender.className='sender';sender.textContent=m.role==='user'?'مجتبى · القائد':m.role==='gemini'?'Gemini · المبتكر العملي':'ChatGPT · المدقق الأمني والتجاري';wrap.append(sender);const shownText=m.displayText??m.text;const bubble=document.createElement('div');bubble.className='bubble';addText(bubble,shownText);for(const a of(m.attachments||[])){const file=document.createElement('div');file.className='file';file.textContent='📄 '+a.name+' · '+(a.text||'').length.toLocaleString('ar')+' حرف';bubble.append(file)}wrap.append(bubble);if(m.role==='gemini'||m.role==='gpt'){const actions=document.createElement('div');actions.className='actions';const copy=document.createElement('button');copy.className='mini';copy.textContent='📋 نسخ البرومبت';copy.onclick=()=>navigator.clipboard?.writeText(shownText).then(()=>toast('تم النسخ.')).catch(()=>toast('تعذّر النسخ.'));const save=document.createElement('button');save.className='mini';save.textContent='💾 حفظ (.md)';save.onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([`# ${sender.text}\n\n${shownText}\n`],{type:'text/markdown;charset=utf-8'}));a.download=`council-${m.role}-${(m.time||'').slice(0,10)}.md`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};actions.append(copy,save);wrap.append(actions)}if(m.role==='gemini'&&m.success&&Array.isArray(m.discussionLog)&&m.discussionLog.length){const panel=document.createElement('details');panel.className='discussion';const summary=document.createElement('summary');const rounds=m.discussionLog.filter(entry=>entry.role==='gpt').length;summary.textContent=`🔍 عرض نقاش المجلس التنفيذي (${rounds} جولات)`;panel.append(summary);const log=document.createElement('div');log.className='discussion-log';for(const entry of m.discussionLog){const item=document.createElement('div');item.className='discussion-entry '+(entry.role==='gpt'?'gpt':'gemini');const label=document.createElement('div');label.className='discussion-speaker';label.textContent=entry.role==='gpt'?'ChatGPT - المدقق الأمني والتجاري':'Gemini - المبتكر العملي';item.append(label);const content=document.createElement('div');addText(content,entry.text);item.append(content);log.append(item)}panel.append(log);wrap.append(panel)}row.append(wrap);chat.append(row)}const status=snapshot?.status||'IDLE';$('#led').classList.toggle('off',!['RUNNING','COMPLETED'].includes(status));$('#connection').textContent=status==='RUNNING'?'المستشاران يناقشان المهمة…':status==='PAUSED'?'متوقف مؤقتًا':status==='COMPLETED'?'اكتملت المهمة · بانتظار التوجيه':'جاهز';$('#connection').classList.remove('retry');$('#counter').textContent=status==='RUNNING'?`الدور ${snapshot.turns} · الحد ${snapshot.settings.maxTurns}`:'';$('#pauseBtn').disabled=['IDLE','COMPLETED'].includes(status);$('#pauseLabel').textContent=status==='PAUSED'?'استمرار':'إيقاف مؤقت';$('#pauseBtn').firstChild.textContent=status==='PAUSED'?'▶ ':'⏸ ';if(nearBottom)bottom(false)}async function refresh(){try{let next=await api('/api/state');const local=readLocalBackup();const remoteEmpty=!next.messages.length&&!(next.memory&&next.memory.text);const restoreAttemptKey='councilRestoreAttempted:'+next.storageId;if(local&&local.storageId&&next.storageId&&local.storageId!==next.storageId&&remoteEmpty&&hasBackupData(local)&&!sessionStorage.getItem(restoreAttemptKey)){await api('/api/restore',{method:'POST',body:JSON.stringify({format:'ai-council-backup',version:1,messages:local.messages||[],memory:local.memory||{text:'',name:''},settings:local.settings||{delay:4,maxTurns:12}})});sessionStorage.setItem(restoreAttemptKey,'1');next=await api('/api/state');toast('استُعيدت النسخة المحلية إلى قاعدة الخادم الجديدة.')}const encoded=JSON.stringify(next);snapshot=next;if(encoded!==lastStateJSON){lastStateJSON=encoded;render();saveLocalBackup(next)}}catch(e){if(!$('#authModal').classList.contains('show'))$('#connection').textContent=e.message}}async function poll(){await refresh()}async function upload(file,purpose){const form=new FormData();form.append('file',file);const result=await api('/api/upload?purpose='+purpose,{method:'POST',body:form});return result}$('#loginBtn').onclick=async()=>{const pin=$('#loginPin').value;try{const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});const d=await r.json();if(!r.ok)throw Error(d.detail||'PIN غير صحيح');sessionStorage.setItem('appPin',pin);$('#authError').textContent='';close('authModal');await refresh()}catch(e){$('#authError').textContent=e.message}};$('#loginPin').onkeydown=e=>{if(e.key==='Enter')$('#loginBtn').click()};$('#sendBtn').onclick=async()=>{if(busy)return;const text=$('#prompt').value.trim();if(!text&&!pending.length)return;busy=true;$('#sendBtn').disabled=true;try{await api('/api/send',{method:'POST',body:JSON.stringify({text,attachments:pending})});$('#prompt').value='';$('#prompt').style.height='auto';pending=[];showPending();await refresh()}catch(e){toast(e.message)}finally{busy=false;$('#sendBtn').disabled=false}};$('#prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#sendBtn').click()}};$('#prompt').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};function showPending(){$('#pending').replaceChildren();pending.forEach((f,i)=>{const c=document.createElement('span');c.className='chip';c.textContent='📄 '+f.name+' ('+f.text.length.toLocaleString('ar')+' حرف)';c.title='اضغط للحذف';c.onclick=()=>{pending.splice(i,1);showPending()};$('#pending').append(c)})}$('#attachBtn').onclick=()=>$('#fileInput').click();$('#fileInput').onchange=async e=>{for(const file of e.target.files){try{const f=await upload(file,'chat');pending.push({name:f.name,text:f.text})}catch(err){toast(err.message)}}showPending();e.target.value=''};$('#pauseBtn').onclick=async()=>{try{if(snapshot?.status==='RUNNING')await api('/api/pause',{method:'POST'});else await api('/api/resume',{method:'POST'});await refresh()}catch(e){toast(e.message)}};$('#clearBtn').onclick=()=>open('confirmModal');$('#confirmClear').onclick=async()=>{try{await api('/api/messages',{method:'DELETE'});close('confirmModal');await refresh()}catch(e){toast(e.message)}};$('#settingsBtn').onclick=()=>{const s=snapshot?.settings||{};$('#delay').value=s.delay??4;$('#delayLabel').textContent=$('#delay').value;$('#maxTurns').value=s.maxTurns||12;$('#geminiKey').value='';$('#newPin').value='';$('#removePin').checked=false;open('settingsModal')};$('#delay').oninput=()=>$('#delayLabel').textContent=$('#delay').value;$('#exportBackup').onclick=async()=>{try{const data=await api('/api/backup');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json;charset=utf-8'}));a.download='ai-council-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast('تم تنزيل النسخة الاحتياطية.')}catch(e){toast(e.message)}};$('#importBackup').onclick=()=>$('#backupFile').click();$('#backupFile').onchange=async e=>{const file=e.target.files[0];if(!file)return;try{const backup=JSON.parse(await file.text());if(backup.format!=='ai-council-backup'||backup.version!==1)throw Error('صيغة ملف النسخة غير مدعومة.');if(!confirm('ستُستبدل المحادثة والذاكرة وإعدادات الأدوار الحالية بمحتوى النسخة. لن تتغير مفاتيح API أو PIN. هل تريد المتابعة؟'))return;await api('/api/restore',{method:'POST',body:JSON.stringify(backup)});lastStateJSON='';await refresh();toast('تمت استعادة النسخة الاحتياطية.')}catch(err){toast(err.message||'تعذّر قراءة النسخة.')}finally{e.target.value=''}};$('#saveSettings').onclick=async()=>{try{const result=await api('/api/settings',{method:'POST',body:JSON.stringify({gemini_key:$('#geminiKey').value,turn_delay:Number($('#delay').value),max_turns:Number($('#maxTurns').value),pin:$('#newPin').value,remove_pin:$('#removePin').checked})});if($('#newPin').value){sessionStorage.setItem('appPin',$('#newPin').value)}if($('#removePin').checked)sessionStorage.removeItem('appPin');close('settingsModal');toast('تم حفظ الإعدادات.');await refresh()}catch(e){toast(e.message)}};$('#memoryBtn').onclick=()=>{const m=snapshot?.memory||{};memoryFilename=m.name||'';$('#memoryText').value=m.text||'';$('#memoryName').textContent=memoryFilename?'المرجع: '+memoryFilename:'';open('memoryModal')};$('#memoryFile').onchange=async e=>{const f=e.target.files[0];if(f){try{const result=await upload(f,'memory');$('#memoryText').value=result.text;memoryFilename=result.name;$('#memoryName').textContent='تم استخراج '+result.text.length.toLocaleString('ar')+' حرف من '+result.name;await refresh()}catch(err){toast(err.message)}}e.target.value=''};$('#saveMemory').onclick=async()=>{try{await api('/api/memory',{method:'POST',body:JSON.stringify({text:$('#memoryText').value,name:memoryFilename})});close('memoryModal');toast('حُفظت ذاكرة المشاريع.');await refresh()}catch(e){toast(e.message)}};$('#deleteMemory').onclick=async()=>{try{await api('/api/memory',{method:'POST',body:JSON.stringify({text:'',name:''})});$('#memoryText').value='';await refresh();toast('حُذفت الذاكرة.')}catch(e){toast(e.message)}};$('#themeBtn').onclick=()=>{document.body.classList.toggle('dark');localStorage.setItem('councilTheme',document.body.classList.contains('dark')?'dark':'light');$('#themeBtn').textContent=document.body.classList.contains('dark')?'☀':'☾'};if(localStorage.getItem('councilTheme')==='dark'){document.body.classList.add('dark');$('#themeBtn').textContent='☀'}document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.backdrop.show').forEach(m=>{if(m.id!=='authModal')m.classList.remove('show')})});refresh();setInterval(poll,2000)})();
+(()=>{'use strict';const $=s=>document.querySelector(s),chat=$('#chat');let snapshot=null,pending=[],busy=false,memoryFilename='',lastStateJSON='',localBackupWarning=false;const LOCAL_BACKUP_KEY='aiCouncilCloudBackupV1';function readLocalBackup(){try{return JSON.parse(localStorage.getItem(LOCAL_BACKUP_KEY)||'null')}catch{return null}}function saveLocalBackup(state){const backup={format:'ai-council-backup',version:1,storageId:state.storageId,messages:state.messages,memory:state.memory,settings:{delay:state.settings.delay,maxTurns:state.settings.maxTurns}};try{const previous=readLocalBackup();if(previous&&JSON.stringify({storageId:previous.storageId,messages:previous.messages,memory:previous.memory,settings:previous.settings})===JSON.stringify({storageId:backup.storageId,messages:backup.messages,memory:backup.memory,settings:backup.settings}))return;backup.savedAt=new Date().toISOString();localStorage.setItem(LOCAL_BACKUP_KEY,JSON.stringify(backup))}catch{if(!localBackupWarning){localBackupWarning=true;toast('تعذّر حفظ نسخة المتصفح؛ قد تكون مساحة التخزين ممتلئة. نزّل نسخة JSON للاحتفاظ بنسخة خارجية.')}}}function hasBackupData(b){return !!(b&&((b.messages||[]).length||(b.memory&&b.memory.text)))}const api=async(url,options={})=>{const headers={...(options.headers||{}),'X-App-PIN':sessionStorage.getItem('appPin')||''};if(options.body&&!(options.body instanceof FormData))headers['Content-Type']='application/json';const r=await fetch(url,{...options,headers});if(r.status===401&&url!='/api/auth'){open('authModal');throw Error('يلزم إدخال PIN.')}let data={};try{data=await r.json()}catch{}if(!r.ok)throw Error(data.detail||`HTTP ${r.status}`);return data};function open(id){$('#'+id).classList.add('show')}function close(id){$('#'+id).classList.remove('show')}document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>close(b.dataset.close));document.querySelectorAll('.backdrop').forEach(m=>m.addEventListener('click',e=>{if(e.target===m&&m.id!=='authModal')m.classList.remove('show')}));function toast(t){const n=document.createElement('div');n.textContent=t;Object.assign(n.style,{position:'fixed',bottom:'22px',left:'50%',transform:'translateX(-50%)',background:'var(--text)',color:'var(--surface)',padding:'9px 15px',borderRadius:'10px',zIndex:20,fontSize:'11px'});document.body.append(n);setTimeout(()=>n.remove(),3200)}function bottom(smooth=false){requestAnimationFrame(()=>chat.scrollTo({top:chat.scrollHeight,behavior:smooth?'smooth':'instant'}))}function addText(el,text){const parts=String(text||'').split(/```[\w-]*\n?([\s\S]*?)```/g);for(let i=0;i<parts.length;i++){if(i%2===0){const span=document.createElement('span');span.textContent=parts[i];el.append(span)}else{const pre=document.createElement('pre');pre.textContent=parts[i].replace(/\n$/,'');el.append(pre)}}}function render(){const nearBottom=chat.scrollHeight-chat.scrollTop-chat.clientHeight<80;chat.replaceChildren();if(!snapshot?.messages?.length){const w=document.createElement('div');w.className='welcome';w.innerHTML='<div><div class="big">✧</div><h2>مرحبًا بك في مجلسك التنفيذي</h2><p>أرسل مهمة، وسيناقشها المستشار المبتكر والمدقق حتى اكتمالها. يواصل الخادم العمل ما دامت منصة الاستضافة تشغّل التطبيق.</p></div>';chat.append(w)}else for(const m of snapshot.messages){const row=document.createElement('div');row.className='row '+m.role;if(m.role==='system'){const pill=document.createElement('div');pill.className='system-pill'+(m.success?' ok':'');pill.textContent=m.text;row.append(pill);chat.append(row);continue}if(m.role==='gemini'||m.role==='gpt'){const av=document.createElement('div');av.className='avatar '+m.role;av.textContent=m.role==='gemini'?'✦':'GPT';row.append(av)}const wrap=document.createElement('div');wrap.className='wrap';const sender=document.createElement('div');sender.className='sender';sender.textContent=m.role==='user'?'مجتبى · القائد':m.role==='gemini'?'Gemini · المبتكر العملي':'ChatGPT · المدقق الأمني والتجاري';wrap.append(sender);const shownText=m.displayText??m.text;const bubble=document.createElement('div');bubble.className='bubble';addText(bubble,shownText);for(const a of(m.attachments||[])){if(a.kind==='image'){const holder=document.createElement('div');holder.className='image-attachment';const image=document.createElement('img');image.className='message-image';image.src=a.dataUrl;image.alt=a.name||'صورة مرفقة';image.loading='lazy';holder.append(image);const caption=document.createElement('div');caption.className='image-caption';caption.textContent=(a.name||'صورة')+' · '+(a.mimeType||'');holder.append(caption);bubble.append(holder)}else{const file=document.createElement('div');file.className='file';file.textContent='📄 '+a.name+' · '+(a.text||'').length.toLocaleString('ar')+' حرف';bubble.append(file)}}wrap.append(bubble);if(m.role==='gemini'||m.role==='gpt'){const actions=document.createElement('div');actions.className='actions';const copy=document.createElement('button');copy.className='mini';copy.textContent='📋 نسخ البرومبت';copy.onclick=()=>navigator.clipboard?.writeText(shownText).then(()=>toast('تم النسخ.')).catch(()=>toast('تعذّر النسخ.'));const save=document.createElement('button');save.className='mini';save.textContent='💾 حفظ (.md)';save.onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([`# ${sender.text}\n\n${shownText}\n`],{type:'text/markdown;charset=utf-8'}));a.download=`council-${m.role}-${(m.time||'').slice(0,10)}.md`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};actions.append(copy,save);wrap.append(actions)}if(m.role==='gemini'&&m.success&&Array.isArray(m.discussionLog)&&m.discussionLog.length){const panel=document.createElement('details');panel.className='discussion';const summary=document.createElement('summary');const rounds=m.discussionLog.filter(entry=>entry.role==='gpt').length;summary.textContent=`🔍 عرض نقاش المجلس التنفيذي (${rounds} جولات)`;panel.append(summary);const log=document.createElement('div');log.className='discussion-log';for(const entry of m.discussionLog){const item=document.createElement('div');item.className='discussion-entry '+(entry.role==='gpt'?'gpt':'gemini');const label=document.createElement('div');label.className='discussion-speaker';label.textContent=entry.role==='gpt'?'ChatGPT - المدقق الأمني والتجاري':'Gemini - المبتكر العملي';item.append(label);const content=document.createElement('div');addText(content,entry.text);item.append(content);log.append(item)}panel.append(log);wrap.append(panel)}row.append(wrap);chat.append(row)}const status=snapshot?.status||'IDLE';$('#led').classList.toggle('off',!['RUNNING','COMPLETED'].includes(status));$('#connection').textContent=status==='RUNNING'?'المستشاران يناقشان المهمة…':status==='PAUSED'?'متوقف مؤقتًا':status==='COMPLETED'?'اكتملت المهمة · بانتظار التوجيه':'جاهز';$('#connection').classList.remove('retry');$('#counter').textContent=status==='RUNNING'?`الدور ${snapshot.turns} · الحد ${snapshot.settings.maxTurns}`:'';$('#pauseBtn').disabled=['IDLE','COMPLETED'].includes(status);$('#pauseLabel').textContent=status==='PAUSED'?'استمرار':'إيقاف مؤقت';$('#pauseBtn').firstChild.textContent=status==='PAUSED'?'▶ ':'⏸ ';if(nearBottom)bottom(false)}async function refresh(){try{let next=await api('/api/state');const local=readLocalBackup();const remoteEmpty=!next.messages.length&&!(next.memory&&next.memory.text);const restoreAttemptKey='councilRestoreAttempted:'+next.storageId;if(local&&local.storageId&&next.storageId&&local.storageId!==next.storageId&&remoteEmpty&&hasBackupData(local)&&!sessionStorage.getItem(restoreAttemptKey)){await api('/api/restore',{method:'POST',body:JSON.stringify({format:'ai-council-backup',version:1,messages:local.messages||[],memory:local.memory||{text:'',name:''},settings:local.settings||{delay:4,maxTurns:12}})});sessionStorage.setItem(restoreAttemptKey,'1');next=await api('/api/state');toast('استُعيدت النسخة المحلية إلى قاعدة الخادم الجديدة.')}const encoded=JSON.stringify(next);snapshot=next;if(encoded!==lastStateJSON){lastStateJSON=encoded;render();saveLocalBackup(next)}}catch(e){if(!$('#authModal').classList.contains('show'))$('#connection').textContent=e.message}}async function poll(){await refresh()}async function upload(file,purpose){const form=new FormData();form.append('file',file);const result=await api('/api/upload?purpose='+purpose,{method:'POST',body:form});return result}$('#loginBtn').onclick=async()=>{const pin=$('#loginPin').value;try{const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});const d=await r.json();if(!r.ok)throw Error(d.detail||'PIN غير صحيح');sessionStorage.setItem('appPin',pin);$('#authError').textContent='';close('authModal');await refresh()}catch(e){$('#authError').textContent=e.message}};$('#loginPin').onkeydown=e=>{if(e.key==='Enter')$('#loginBtn').click()};async function downloadFullMemory(format){try{const response=await fetch('/api/full-memory?format='+encodeURIComponent(format),{headers:{'X-App-PIN':sessionStorage.getItem('appPin')||''}});if(response.status===401){open('authModal');throw Error('يلزم إدخال PIN.')}if(!response.ok){let detail='تعذّر إنشاء ملف الذاكرة الشاملة.';try{const data=await response.json();detail=data.detail||detail}catch{}throw Error(detail)}const blob=await response.blob();const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=format==='pdf'?'ذاكرة_المشاريع_وبراءات_الاختراع_الشاملة.pdf':'ذاكرة_المشاريع_وبراءات_الاختراع_الشاملة.md';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);toast(format==='pdf'?'تم تنزيل PDF الذاكرة الشاملة.':'تم تنزيل Markdown الذاكرة الشاملة.')}catch(e){toast(e.message)}}
+$('#sendBtn').onclick=async()=>{if(busy)return;const text=$('#prompt').value;if(!text.trim()&&!pending.length)return;busy=true;$('#sendBtn').disabled=true;try{await api('/api/send',{method:'POST',body:JSON.stringify({text,attachments:pending})});$('#prompt').value='';$('#prompt').style.height='auto';pending=[];showPending();await refresh()}catch(e){toast(e.message)}finally{busy=false;$('#sendBtn').disabled=false}};$('#prompt').onkeydown=e=>{if(e.key==='Enter'&&e.ctrlKey){e.preventDefault();$('#sendBtn').click()}};$('#prompt').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};function showPending(){$('#pending').replaceChildren();pending.forEach((f,i)=>{const card=document.createElement('div');card.className='pending-card';if(f.kind==='image'){const image=document.createElement('img');image.src=f.dataUrl;image.alt=f.name||'صورة';card.append(image);const label=document.createElement('span');label.textContent=f.name||'صورة';card.append(label)}else{const label=document.createElement('span');label.textContent='📄 '+f.name+' ('+(f.text||'').length.toLocaleString('ar')+' حرف)';card.append(label)}const remove=document.createElement('button');remove.type='button';remove.textContent='×';remove.title='حذف المرفق';remove.onclick=()=>{pending.splice(i,1);showPending()};card.append(remove);$('#pending').append(card)})}function readImage(file){return new Promise((resolve,reject)=>{if(file.size>8*1024*1024){reject(Error('الحد الأقصى لحجم الصورة 8 ميغابايت.'));return}const extension=(file.name.split('.').pop()||'').toLowerCase();const mime=file.type||({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp'}[extension]||'');if(!['image/png','image/jpeg','image/webp'].includes(mime)){reject(Error('الصور المدعومة: PNG وJPG وJPEG وWEBP.'));return}const reader=new FileReader();reader.onload=()=>resolve({kind:'image',name:file.name,mimeType:mime,dataUrl:String(reader.result),text:''});reader.onerror=()=>reject(Error('تعذّرت قراءة الصورة.'));reader.readAsDataURL(file)})}$('#attachBtn').onclick=()=>$('#fileInput').click();$('#fileInput').onchange=async e=>{for(const file of e.target.files){try{if(file.type.startsWith('image/')||/\.(png|jpe?g|webp)$/i.test(file.name)){pending.push(await readImage(file))}else{const f=await upload(file,'chat');pending.push({kind:'file',name:f.name,text:f.text})}}catch(err){toast(err.message)}}showPending();e.target.value=''};$('#pauseBtn').onclick=async()=>{try{if(snapshot?.status==='RUNNING')await api('/api/pause',{method:'POST'});else await api('/api/resume',{method:'POST'});await refresh()}catch(e){toast(e.message)}};$('#clearBtn').onclick=()=>open('confirmModal');$('#confirmClear').onclick=async()=>{try{await api('/api/messages',{method:'DELETE'});close('confirmModal');await refresh()}catch(e){toast(e.message)}};$('#settingsBtn').onclick=()=>{const s=snapshot?.settings||{};$('#delay').value=s.delay??4;$('#delayLabel').textContent=$('#delay').value;$('#maxTurns').value=s.maxTurns||12;$('#geminiKey').value='';$('#newPin').value='';$('#removePin').checked=false;open('settingsModal')};$('#delay').oninput=()=>$('#delayLabel').textContent=$('#delay').value;$('#exportBackup').onclick=async()=>{try{const data=await api('/api/backup');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json;charset=utf-8'}));a.download='ai-council-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast('تم تنزيل النسخة الاحتياطية.')}catch(e){toast(e.message)}};$('#importBackup').onclick=()=>$('#backupFile').click();$('#backupFile').onchange=async e=>{const file=e.target.files[0];if(!file)return;try{const backup=JSON.parse(await file.text());if(backup.format!=='ai-council-backup'||backup.version!==1)throw Error('صيغة ملف النسخة غير مدعومة.');if(!confirm('ستُستبدل المحادثة والذاكرة وإعدادات الأدوار الحالية بمحتوى النسخة. لن تتغير مفاتيح API أو PIN. هل تريد المتابعة؟'))return;await api('/api/restore',{method:'POST',body:JSON.stringify(backup)});lastStateJSON='';await refresh();toast('تمت استعادة النسخة الاحتياطية.')}catch(err){toast(err.message||'تعذّر قراءة النسخة.')}finally{e.target.value=''}};$('#saveSettings').onclick=async()=>{try{const result=await api('/api/settings',{method:'POST',body:JSON.stringify({gemini_key:$('#geminiKey').value,turn_delay:Number($('#delay').value),max_turns:Number($('#maxTurns').value),pin:$('#newPin').value,remove_pin:$('#removePin').checked})});if($('#newPin').value){sessionStorage.setItem('appPin',$('#newPin').value)}if($('#removePin').checked)sessionStorage.removeItem('appPin');close('settingsModal');toast('تم حفظ الإعدادات.');await refresh()}catch(e){toast(e.message)}};$('#memoryBtn').onclick=()=>{const m=snapshot?.memory||{};memoryFilename=m.name||'';$('#memoryText').value=m.text||'';$('#memoryName').textContent=memoryFilename?'المرجع: '+memoryFilename:'';open('memoryModal')};$('#exportFullMemory').onclick=()=>downloadFullMemory('pdf');$('#exportFullMemoryMd').onclick=()=>downloadFullMemory('md');$('#memoryFile').onchange=async e=>{const f=e.target.files[0];if(f){try{const result=await upload(f,'memory');$('#memoryText').value=result.text;memoryFilename=result.name;$('#memoryName').textContent='تم استخراج '+result.text.length.toLocaleString('ar')+' حرف من '+result.name;await refresh()}catch(err){toast(err.message)}}e.target.value=''};$('#saveMemory').onclick=async()=>{try{await api('/api/memory',{method:'POST',body:JSON.stringify({text:$('#memoryText').value,name:memoryFilename})});close('memoryModal');toast('حُفظت ذاكرة المشاريع.');await refresh()}catch(e){toast(e.message)}};$('#deleteMemory').onclick=async()=>{try{await api('/api/memory',{method:'POST',body:JSON.stringify({text:'',name:''})});$('#memoryText').value='';await refresh();toast('حُذفت الذاكرة.')}catch(e){toast(e.message)}};$('#themeBtn').onclick=()=>{document.body.classList.toggle('dark');localStorage.setItem('councilTheme',document.body.classList.contains('dark')?'dark':'light');$('#themeBtn').textContent=document.body.classList.contains('dark')?'☀':'☾'};if(localStorage.getItem('councilTheme')==='dark'){document.body.classList.add('dark');$('#themeBtn').textContent='☀'}document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.backdrop.show').forEach(m=>{if(m.id!=='authModal')m.classList.remove('show')})});refresh();setInterval(poll,2000)})();
 </script></body></html>'''
