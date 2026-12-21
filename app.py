@@ -39,6 +39,14 @@ DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "chat_state.db"))).expanduser
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 DB_LOCK = threading.RLock()
 OPENAI_MODEL = "gpt-4o-mini"
+TRANSIENT_PROVIDER_STATUS_CODES = {429, 503}
+RETRY_DELAYS_SECONDS = (4, 8, 12, 16)
+GEMINI_PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_FALLBACK_MODELS = (
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+)
+GEMINI_MODELS = tuple(dict.fromkeys((GEMINI_PRIMARY_MODEL, *GEMINI_FALLBACK_MODELS)))
 IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 FULL_MEMORY_PDF_NAME = "ذاكرة_المشاريع_وبراءات_الاختراع_الشاملة.pdf"
@@ -422,7 +430,12 @@ def image_parts_for_message(message: dict[str, Any]) -> list[dict[str, Any]]:
     return parts
 
 
-async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
+async def request_gemini(
+    client: httpx.AsyncClient,
+    history: list[dict[str, Any]],
+    values: dict[str, str],
+    model: str = GEMINI_PRIMARY_MODEL,
+) -> str:
     contents: list[dict[str, Any]] = []
     for message in history:
         role = "user" if message["role"] == "user" else "model"
@@ -433,7 +446,7 @@ async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]
         else:
             contents.append({"role": role, "parts": parts})
     system = GEMINI_PERSONA + memory_context()
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     response = await client.post(
         url,
         params={"key": values["gemini_key"]},
@@ -454,6 +467,54 @@ async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]
 
 def openai_api_key() -> str:
     return os.getenv("OPENAI_API_KEY", "").strip()
+
+
+async def wait_for_transient_retry(delay: int) -> None:
+    """Wait silently while keeping the worker marked RUNNING."""
+    set_values({"status": "RUNNING", "retry_in": str(delay)})
+    for remaining in range(delay, 0, -1):
+        set_values({"status": "RUNNING", "retry_in": str(remaining)})
+        await asyncio.sleep(1)
+    set_values({"status": "RUNNING", "retry_in": "0"})
+
+
+async def request_with_smart_retries(
+    client: httpx.AsyncClient,
+    role: str,
+    history: list[dict[str, Any]],
+    values: dict[str, str],
+) -> str:
+    """Retry 429/503 silently, then fail over Gemini models after repeated 503s."""
+    models = GEMINI_MODELS if role == "gemini" else (None,)
+    last_error: httpx.HTTPStatusError | None = None
+
+    for model in models:
+        for attempt in range(len(RETRY_DELAYS_SECONDS) + 1):
+            try:
+                if role == "gemini":
+                    answer = await request_gemini(client, history, values, model=model or GEMINI_PRIMARY_MODEL)
+                else:
+                    answer = await request_second(client, history, values)
+                set_values({"retry_in": "0", "status": "RUNNING"})
+                return answer
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if status_code not in TRANSIENT_PROVIDER_STATUS_CODES:
+                    raise
+                last_error = exc
+                exhausted = attempt >= len(RETRY_DELAYS_SECONDS)
+                if exhausted:
+                    # A Gemini 503 exhausts this model and immediately tries the next model.
+                    # A 429 remains tied to the same provider/model and is reported only after
+                    # all four silent retries, avoiding an unnecessary model switch.
+                    if role == "gemini" and status_code == 503:
+                        break
+                    raise
+                await wait_for_transient_retry(RETRY_DELAYS_SECONDS[attempt])
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("لم يُرجع المزود استجابة.")
 
 
 async def request_second(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
@@ -523,20 +584,10 @@ async def debate_worker() -> None:
                     return
                 role = values.get("next_speaker", "gemini")
                 history = conversation()
-                while True:
-                    try:
-                        if role == "gemini":
-                            answer = await request_gemini(client, history, values)
-                        else:
-                            answer = await request_second(client, history, values)
-                        break
-                    except httpx.HTTPStatusError as exc:
-                        if exc.response.status_code != 429:
-                            raise RuntimeError(f"HTTP {exc.response.status_code}: {await api_error(exc.response)}") from exc
-                        for seconds in range(10, 0, -1):
-                            set_values({"retry_in": str(seconds), "status": "RUNNING"})
-                            await asyncio.sleep(1)
-                        set_values({"retry_in": "0"})
+                try:
+                    answer = await request_with_smart_retries(client, role, history, values)
+                except httpx.HTTPStatusError as exc:
+                    raise RuntimeError(f"HTTP {exc.response.status_code}: {await api_error(exc.response)}") from exc
                 answer_text = answer.rstrip()
                 review_approved = role == "gpt" and answer_text.endswith("[REVIEW_APPROVED]")
                 done = role == "gemini" and answer_text.endswith("[TASK_DONE]")
