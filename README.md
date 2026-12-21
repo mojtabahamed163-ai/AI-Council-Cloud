@@ -69,8 +69,8 @@ uvicorn app:app --host 127.0.0.1 --port 7860
 - الخدمة المنشورة: <https://ai-council-cloud.onrender.com>.
 - فحص الصحة: <https://ai-council-cloud.onrender.com/api/health>؛ تم التحقق منه بعد النشر وأعاد `HTTP 200` مع JSON يدل على سلامة التطبيق.
 - مصدر النشر هو فرع `main` من هذا المستودع الخاص، باستخدام Docker وخطة Render **Free**، مع تعيين `/api/health` كمسار فحص صحة.
-- تم ضبط `APP_PIN` في إعدادات Render السرية، كما ضُبط `SECOND_PROVIDER=openrouter` و`SECOND_MODEL=meta-llama/llama-3.3-70b-instruct:free`. لا تُحفظ قيمة PIN أو أي مفاتيح API في المستودع.
-- لم تُضف مفاتيح `GEMINI_API_KEY` أو `SECOND_API_KEY` الفعلية بعد؛ يلزم إدخالهما في إعدادات Environment في Render لتفعيل استدعاءات المستشارين. لا تستخدم قيمًا نائبة أو تضع المفاتيح في Git.
+- تم ضبط `APP_PIN` كسر في Render، واختيار `SECOND_PROVIDER=openrouter` و`SECOND_MODEL=openrouter/free` لتوجيه الطلب إلى نموذج مجاني متاح. مفتاح OpenRouter محفوظ في متغير Render السري `OPENROUTER_API_KEY`؛ لا تُحفظ قيمة PIN أو مفاتيح API في Git.
+- يقرأ التطبيق `OPENROUTER_API_KEY` مباشرةً عند اختيار OpenRouter، ويتقدم على `SECOND_API_KEY` وعلى المفتاح المحفوظ في إعدادات التطبيق. نماذج OpenRouter المجانية تخضع لحدود الاستخدام والتوفر لدى المزود؛ راجع [قائمة النماذج المجانية](https://openrouter.ai/collections/free-models).
 
 ## قيود النشر والتخزين
 
@@ -91,7 +91,8 @@ uvicorn app:app --host 127.0.0.1 --port 7860
 | `DB_PATH` | مسار ملف SQLite الكامل، ويتقدم على `DATA_DIR` | `$DATA_DIR/chat_state.db` |
 | `APP_PIN` | PIN أولي يُخزّن hash عند إنشاء قاعدة البيانات | لا PIN |
 | `GEMINI_API_KEY` | مفتاح Gemini الأولي | فارغ |
-| `SECOND_API_KEY` | مفتاح OpenAI/OpenRouter الأولي | فارغ |
+| `SECOND_API_KEY` | مفتاح OpenAI، أو مفتاح احتياطي لـ OpenRouter | فارغ |
+| `OPENROUTER_API_KEY` | مفتاح OpenRouter؛ يتقدم على المفتاح الاحتياطي عند اختيار OpenRouter | فارغ |
 | `SECOND_PROVIDER` | `openai` أو `openrouter` | `openai` |
 | `SECOND_MODEL` | اسم النموذج الثاني | `gpt-4o-mini` |
 | `TURN_DELAY` | مهلة الأدوار بالثواني، 0–30 | `4` |

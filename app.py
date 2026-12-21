@@ -80,7 +80,7 @@ def init_db() -> None:
     defaults = {
         "gemini_key": os.getenv("GEMINI_API_KEY", ""),
         "second_provider": os.getenv("SECOND_PROVIDER", "openai").lower(),
-        "second_key": os.getenv("SECOND_API_KEY", ""),
+        "second_key": os.getenv("OPENROUTER_API_KEY") or os.getenv("SECOND_API_KEY", ""),
         "second_model": os.getenv("SECOND_MODEL", "gpt-4o-mini"),
         "turn_delay": os.getenv("TURN_DELAY", "4"),
         "max_turns": os.getenv("MAX_TURNS", "12"),
@@ -341,6 +341,13 @@ async def request_gemini(client: httpx.AsyncClient, history: list[dict[str, Any]
     return text
 
 
+def configured_second_api_key(values: dict[str, str]) -> str:
+    provider = values.get("second_provider", "openai").lower()
+    if provider == "openrouter":
+        return os.getenv("OPENROUTER_API_KEY") or os.getenv("SECOND_API_KEY") or values.get("second_key", "")
+    return os.getenv("SECOND_API_KEY") or values.get("second_key", "")
+
+
 async def request_second(client: httpx.AsyncClient, history: list[dict[str, Any]], values: dict[str, str]) -> str:
     provider = values.get("second_provider", "openai").lower()
     endpoint = "https://openrouter.ai/api/v1/chat/completions" if provider == "openrouter" else "https://api.openai.com/v1/chat/completions"
@@ -350,7 +357,7 @@ async def request_second(client: httpx.AsyncClient, history: list[dict[str, Any]
     for message in history:
         role = "user" if message["role"] == "user" else "assistant"
         messages.append({"role": role, "content": f"[{message['role']}]\n{history_text(message)}"})
-    headers = {"Authorization": f"Bearer {values['second_key']}"}
+    headers = {"Authorization": f"Bearer {configured_second_api_key(values)}"}
     if provider == "openrouter":
         headers["HTTP-Referer"] = os.getenv("PUBLIC_APP_URL", "http://localhost")
         headers["X-Title"] = "مجلس الفريق التنفيذي"
@@ -358,7 +365,7 @@ async def request_second(client: httpx.AsyncClient, history: list[dict[str, Any]
         endpoint,
         headers=headers,
         json={
-            "model": values.get("second_model", "gpt-4o-mini"),
+            "model": os.getenv("SECOND_MODEL") or values.get("second_model", "gpt-4o-mini"),
             "messages": messages,
             "temperature": 0.7,
             "max_tokens": 4096,
@@ -394,7 +401,7 @@ async def debate_worker() -> None:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0)) as client:
             while True:
                 values = get_values()
-                if not values.get("gemini_key") or not values.get("second_key"):
+                if not values.get("gemini_key") or not configured_second_api_key(values):
                     add_system("أضف مفتاح Gemini ومفتاح المزود الثاني من الإعدادات لبدء النقاش.")
                     set_values({"status": "PAUSED", "retry_in": "0"})
                     return
